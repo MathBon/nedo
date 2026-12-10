@@ -1,12 +1,21 @@
+# 本模块实现 NeDO 增量势能的 Warp 设备端计算：
+# - 布料膜拉伸（基于 2x2 逆静止形状矩阵的 Stable Neo-Hookean 形式）与弯曲；
+# - 顶点惯性、重力，以及顶点与刚体表面（接触点/法线）的接触和摩擦；
+# - 布料自接触（顶点-三角形、边-边）的接触和摩擦；
+# - 单条轨迹（EnergyTrajectory）与批量轨迹的逐索引能量/梯度调度。
+# Python 侧由 physical.py 负责单轨迹张量分配、kernel launch 与 torch 自动微分桥接；批量 launch 在 train/batch.py。
 import warp as wp
 
 from ..collision.body import triangle_closest_point
 from ..collision.separators import separation_eps
 from .contact import contact_potential, friction_work
 
+# Warp 自动微分关闭：这里的梯度全部由解析公式直接给出。
 wp.set_module_options({"enable_backward": False})
 
 # Term indices matching physical.TERM_NAMES.
+# 能量项在 values/gradients 表中的行索引；必须与 physical.TERM_NAMES 的顺序一致，
+# 否则 evaluate 返回的字典名称会与数值错位。
 _INERTIA = wp.constant(0)
 _STRETCHING = wp.constant(1)
 _BENDING = wp.constant(2)
@@ -17,6 +26,12 @@ _CLOTH_CONTACT = wp.constant(6)
 _CLOTH_FRICTION = wp.constant(7)
 
 
+# 计算单个三角形（顶点 i、j、k）的膜能量及其对三个顶点的梯度。
+# a、b 为当前边向量 x_j-x_i、x_k-x_i；dm00..dm11 为 2x2 逆静止形状矩阵 D^{-1} 的元素，
+# 因此 [f0 f1] = [a b] D^{-1} 是三角形的 3x2 形变梯度 F。
+# determinant = |f0 x f1|^2 = J^2，ratio = sqrt(max(determinant, 1e-20)) ≈ J。
+# area 为静止面积；mu、bulk 为剪切/体积刚度；slope 是 det < 1e-20 时的线性延拓斜率。
+# 返回 (能量, 对 x_j 的梯度 g1, 对 x_k 的梯度 g2)；对 x_i 的梯度为 -(g1+g2)。
 @wp.func
 def stretching(a: wp.vec3, b: wp.vec3, dm00: float, dm10: float, dm01: float, dm11: float,
                area: float, mu: float, bulk: float, slope: float,
@@ -29,26 +44,39 @@ def stretching(a: wp.vec3, b: wp.vec3, dm00: float, dm10: float, dm01: float, dm
     value = 0.0
     g1, g2 = wp.vec3(0.0), wp.vec3(0.0)
     if compute_values:
+        # 能量密度：0.5*mu*(|F|^2 - 2J) + 0.5*bulk*(J-1)^2；
+        # 在 det < 1e-20 处附加 slope*(det-1e-20)，保证退化三角形附近 C^1 连续。
         invariant = wp.dot(f0, f0) + wp.dot(f1, f1)
         density = 0.5 * mu * (invariant - 2.0 * ratio) + 0.5 * bulk * (ratio - 1.0) * (ratio - 1.0)
         if determinant < 1e-20:
             density += slope * (determinant - 1e-20)
         value = area * density
     if compute_gradients:
+        # 对 det 的导数 d(density)/d(det) = (bulk*(J-1) - mu) / (2J)；
+        # 退化区间改用 slope，与上面的线性延拓一致。
         derivative = (bulk * (ratio - 1.0) - mu) / (2.0 * ratio)
         if determinant < 1e-20:
             derivative = slope
+        # p0、p1 是面积加权后能量对 f0、f1 的导数；
+        # 再经链式法则乘以 D^{-1} 得到对边向量 a、b（即 x_j-x_i、x_k-x_i）的梯度 g1、g2。
         p0 = area * (mu * f0 + 2.0 * derivative * wp.cross(f1, cross))
         p1 = area * (mu * f1 + 2.0 * derivative * wp.cross(cross, f0))
         g1, g2 = p0 * dm00 + p1 * dm01, p0 * dm10 + p1 * dm11
     return value, g1, g2
 
 
+# 用于弯曲能量链式法则：已知 g = dE/dv，返回对单位化向量 v/|v| 的梯度，
+# 即把 g 投影到与 normal 垂直的切平面并除以模长 length。
 @wp.func
 def normal_derivative(normal: wp.vec3, length: float, gradient: wp.vec3):
     return (gradient - normal * wp.dot(normal, gradient)) / length
 
 
+# 计算由两个共享边 (x2,x3) 的三角形组成的 hinge 的弯曲能量与四个顶点梯度。
+# a=x2-x0、b=x3-x0 张成第一片三角形；c=x3-x1、d=x2-x1 张成第二片。
+# first=a x b、second=c x d 为两片法向；tangent 为共享边方向；angle 为带符号二面角。
+# 能量 = 0.5 * weight * angle^2，weight 通常为 edge_ke * 静止边长。
+# 两个法向叉积长度或共享边长度小于 1e-6 时跳过计算，返回零能量和零梯度。
 @wp.func
 def bending(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3, weight: float,
             compute_values: bool, compute_gradients: bool):
@@ -66,16 +94,24 @@ def bending(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3, weight: float,
         if compute_values:
             value = 0.5 * weight * angle * angle
         if compute_gradients:
+            # scale = weight*angle/(cos^2+sin^2) 是 d(0.5*w*angle^2)/d(cos)、d/d(sin) 的公共系数；
+            # dc、ds 分别是对 cosine、sine 的偏导，再经法向/切向的链式法则得到 g1、g2、ge。
             scale = weight * angle / (cosine * cosine + sine * sine)
             dc, ds = -sine * scale, cosine * scale
             g1 = normal_derivative(n1, al, dc * n2 + ds * wp.cross(n2, tangent))
             g2 = normal_derivative(n2, bl, dc * n1 + ds * wp.cross(tangent, n1))
             ge = normal_derivative(tangent, el, ds * cross)
+            # first、second、edge 由 a、b、c、d 叉乘/相减得到，按 a,b,c,d 的依赖关系回代，
+            # 最终分配到 x0、x1、x2、x3 四个顶点（x2、x3 为共享边端点）。
             ga, gb, gc, gd = wp.cross(b, g1), wp.cross(g1, a), wp.cross(d, g2), wp.cross(g2, c)
             gi, gj, gk, gl = -ga - gb, -gc - gd, ga + gd - ge, gb + gc + ge
     return value, gi, gj, gk, gl
 
 
+# 自动微分桥接 kernel：EnergyTerms.backward 中按上游传入的权重，
+# 把 8 个能量项各自的解析梯度线性组合成对候选顶点的总梯度。
+# gradients: (8, N, 3)，weights: (行数, 8)，node_ids 为每个输出顶点对应的权重行。
+# node_ids 为空时所有顶点共用第 0 行；批量训练用它区分不同 episode/样本。
 @wp.kernel
 def weighted_gradients(gradients: wp.array2d[wp.vec3], weights: wp.array2d[float],
                        node_ids: wp.array[wp.int64], out: wp.array[wp.vec3]):
@@ -89,6 +125,13 @@ def weighted_gradients(gradients: wp.array2d[wp.vec3], weights: wp.array2d[float
     out[i] = value
 
 
+# 累计顶点 i 与刚体表面的接触/摩擦能量及梯度。
+# points、body_displacement、normals 的第 0 维是布料顶点，第 1 维是刚体形状（接触点/平面）。
+# gap = (x_i - point) . normal；只有产生 penetration（load > 0）时才计能量。
+# contact_potential 返回能量 value 和法向载荷 load；gap 对 x_i 的导数是 normal，
+# 因此能量对 x_i 的梯度为 -load*normal。
+# relative 是顶点相对刚体表面的滑移（布料位移减去刚体位移），用于摩擦功；
+# friction 为摩擦系数，实际传入的摩擦负载为 friction*load。
 @wp.func
 def _body_contact_terms(
     i: int, x_i: wp.vec3, current_i: wp.vec3,
@@ -113,6 +156,11 @@ def _body_contact_terms(
     return energy, work, contact_gradient, slip_gradient
 
 
+# 计算单个布料顶点的惯性、重力、刚体接触与摩擦能量，写入 values 的对应行；
+# 若 compute_gradients 为真，同时写入 gradients。
+# displacement = x - inertial 是相对惯性预测的位移；
+# 惯性势能 = m*|displacement|^2/(2*dt^2)，重力势能 = m*gravity*y（y 为竖直分量）。
+# points.shape[0] 为刚体接触查询覆盖的顶点数，为 0 时表示没有刚体接触。
 @wp.func
 def vertex_energy(
     i: int,
@@ -127,6 +175,7 @@ def vertex_energy(
     values[_INERTIA, i] = mass[i] * wp.dot(displacement, displacement) / (2.0 * dt * dt)
     values[_GRAVITY, i] = gravity * mass[i] * x[i][1]
     if compute_gradients:
+        # 惯性梯度 m*(x-inertial)/dt^2；重力梯度 (0, m*gravity, 0)。
         gradients[_INERTIA, i] = mass[i] * displacement / (dt * dt)
         gradients[_GRAVITY, i] = wp.vec3(0.0, gravity * mass[i], 0.0)
     if points.shape[0] > 0:
@@ -140,6 +189,8 @@ def vertex_energy(
             gradients[_BODY_FRICTION, i] = slip_grad
 
 
+# 按面索引 f 取出三角形顶点与静止量，调用 stretching 计算膜能量；
+# 能量写入拉伸项第 f 列，梯度用原子加散射到共享顶点（一个顶点会被多个面累加）。
 @wp.func
 def stretching_energy(
     f: int,
@@ -159,6 +210,8 @@ def stretching_energy(
         wp.atomic_add(gradients, _STRETCHING, k, g2)
 
 
+# 按 hinge 索引 h 取出四个顶点与权重，调用 bending 计算弯曲能量；
+# 能量写入弯曲项第 h 列，四个顶点梯度用原子加累加。
 @wp.func
 def bending_energy(
     h: int,
@@ -176,6 +229,12 @@ def bending_energy(
         wp.atomic_add(gradients, _BENDING, l, gl)
 
 
+# 顶点-三角形对的保守剔除与最近点计算：
+# 1) 轴对齐包围盒（AABB）距离超过 cutoff 时直接剔除；
+# 2) 再用三角形法向方向上的投影区间做一次剔除（退化三角形跳过该测试）；
+# 3) 通过后调用 triangle_closest_point 返回 (分离向量, 重心坐标)。
+# cutoff = radius + 40*separation_eps(magnitude)，magnitude 随坐标量级放大浮点容差。
+# 返回 (是否命中, point-closest, barycentric)。
 @wp.func
 def _vt_cull_and_closest(point: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3, radius: float):
     lower, upper = wp.min(a, wp.min(b, c)), wp.max(a, wp.max(b, c))
@@ -199,6 +258,11 @@ def _vt_cull_and_closest(point: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3, rad
     return True, point - closest, bary
 
 
+# 边-边对的保守剔除与最近点计算：
+# 1) 两条边的 AABB 距离超过 cutoff 时剔除；
+# 2) 用 (b-a) x (d-c) 轴向的投影区间间隔做第二次剔除（近平行时跳过该测试）；
+# 3) 通过后调用 closest_point_edge_edge 得到参数 (s,t)，分离向量为两最近点之差。
+# 返回 (是否命中, separation, vec2(s,t))；edge_epsilon 用于 closest_point_edge_edge 的数值保护。
 @wp.func
 def _ee_cull_and_closest(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, radius: float, edge_epsilon: float):
     lower1, upper1 = wp.min(a, b), wp.max(a, b)
@@ -224,6 +288,13 @@ def _ee_cull_and_closest(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, radius:
     return True, separation, wp.vec2(s, t)
 
 
+# 给定一对布料基元（顶点-三角形或边-边）的分离向量、4 个受影响顶点及插值权重，
+# 计算接触势能、摩擦功和对应的广义力。
+# distance = |separation|；非有限值原样返回，以便上层传播 NaN/Inf；
+# distance >= radius 时未接触，返回 inactive 与零值。
+# normal 由 separation 归一化；distance 为 0 时置 load=0 以避免除零。
+# relative 是 4 个顶点相对上一步位移的加权滑移；摩擦负载为 friction*load。
+# 返回 (是否激活, 接触能量, 摩擦功, 接触力 -load*normal, 滑移梯度)。
 @wp.func
 def _cloth_contact_terms(
     separation: wp.vec3, ids: wp.vec4i, weights: wp.vec4,
@@ -248,6 +319,12 @@ def _cloth_contact_terms(
     return True, value, work, -load * normal, slip_gradient
 
 
+# 解析第 pair 个布料接触对。前 vertex_count 个是顶点-三角形对，
+# 之后是边-边对（行号 pair - vertex_count）。
+# 顶点-三角形：ids=(顶点, 三角形三个顶点)，权重 (1, -b0, -b1, -b2)；
+# 边-边：ids=(边1起点, 边1终点, 边2起点, 边2终点)，权重 (1-s, s, t-1, -t)。
+# 权重满足“按权重加权后的顶点位置之和 = 两基元之间的分离向量”。
+# 返回 (是否命中, separation, ids, weights)。
 @wp.func
 def _resolve_cloth_pair(
     pair: int, vertex_count: int,
@@ -268,6 +345,11 @@ def _resolve_cloth_pair(
     return hit, separation, ids, wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
 
 
+# 处理第 pair 个布料自接触对：先做宽相剔除/最近点，再计算接触与摩擦，
+# 并把能量/梯度累加到 values/gradients 的布料接触行。
+# values 的列宽 bins 可能小于 pair 数，故用 pair % values.shape[1] 将多对映射到同一列；
+# 非有限的接触能量即使在 not active 分支也写入，用于让上层检测数值爆炸。
+# 梯度按 4 个角点的插值权重散射；多个对可能共享顶点，因此使用原子加。
 @wp.func
 def cloth_energy(
     pair: int, vertex_count: int,
@@ -291,11 +373,15 @@ def cloth_energy(
     wp.atomic_add(values, _CLOTH_CONTACT, pair % values.shape[1], value)
     wp.atomic_add(values, _CLOTH_FRICTION, pair % values.shape[1], work)
     if compute_gradients:
+        # 每个角点的广义力按插值权重分配：接触力与滑移梯度分别累加到两个能量项。
         for corner in range(4):
             wp.atomic_add(gradients, _CLOTH_CONTACT, ids[corner], weights[corner] * contact_force)
             wp.atomic_add(gradients, _CLOTH_FRICTION, ids[corner], weights[corner] * slip_gradient)
 
 
+# 推理/求解用快速路径：每个线程处理一个顶点，一次性写出惯性、重力与刚体接触/摩擦梯度。
+# 公式与 vertex_energy 一致，但不写 values 表；body 查询为空时跳过接触项。
+# 每个顶点只写一次 gradient[i]，因此调用前无需清零。
 @wp.kernel(module="unique", module_options={"enable_backward": False})
 def vertex_gradient(
     x: wp.array[wp.vec3], inertial: wp.array[wp.vec3], current: wp.array[wp.vec3],
@@ -315,6 +401,9 @@ def vertex_gradient(
     gradient[i] = total
 
 
+# 推理/求解用快速路径：一个线程索引 idx 同时覆盖面（拉伸）和 hinge（弯曲）两类基元，
+# 通过各自长度上界判断是否处理；梯度用原子加散射到顶点。
+# 启动线程数为 max(面数, hinge 数)。
 @wp.kernel(module="unique", module_options={"enable_backward": False})
 def elasticity_gradient(
     x: wp.array[wp.vec3], faces: wp.array2d[wp.int32], dm: wp.array3d[float], area: wp.array[float],
@@ -340,6 +429,9 @@ def elasticity_gradient(
         wp.atomic_add(gradient, h3, gl)
 
 
+# 为面与边构建包围球（broad phase）：面球心取 AABB 中心、半径取最远顶点距离；
+# 边球心取中点、半径取半边长；均附加与坐标量级相关的 1e-5*mag 余量，
+# 供布料接触梯度 kernel 先用点-球（VT）或球-球（EE）距离快速排除远处基元。
 @wp.kernel(module="unique", module_options={"enable_backward": False})
 def build_primitive_spheres(
     x: wp.array[wp.vec3], faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
@@ -362,6 +454,8 @@ def build_primitive_spheres(
         edge_spheres[idx] = wp.vec4(ec[0], ec[1], ec[2], er + 1.0e-5 * emag)
 
 
+# 布料接触梯度散射的公共部分：重新计算接触项，激活时把 contact_force+slip_gradient
+# 按 4 个角点权重原子加到 gradient 上。
 @wp.func
 def _scatter_contact_gradient(
     separation: wp.vec3, ids: wp.vec4i, weights: wp.vec4,
@@ -377,6 +471,12 @@ def _scatter_contact_gradient(
             wp.atomic_add(gradient, ids[corner], weights[corner] * force)
 
 
+# 顶点-三角形接触梯度的手动 stride 循环 kernel：pair 从 wp.tid() 开始，以 stride 递增直到上限。
+# 先用面包围球做粗剔除（顶点到球心距离 <= 球半径 + 接触半径），
+# 再调用 _vt_cull_and_closest 做精确剔除并散射梯度。
+# vertex_count 默认是 pairs.vertex_ids 的长度；若提供 pair_counts（按调用方式推断：
+# graph 路径把动态有效计数写入该缓冲），其第 0 个元素是本次有效的顶点-三角形对数。
+# stride 由 Python 侧限制为 min(对数, contact_launch_size)，从而限制网格规模。
 @wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
 def cloth_vt_gradient(
     x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
@@ -407,6 +507,10 @@ def cloth_vt_gradient(
         pair += stride
 
 
+# 边-边接触梯度的手动 stride 循环 kernel：row 从 wp.tid() 开始，以 stride 递增直到上限。
+# 先用两条边的包围球做粗剔除（球心距 <= 两球半径之和 + 接触半径），
+# 再调用 _ee_cull_and_closest 做精确剔除并散射梯度。
+# edge_count 默认是 first_edges 的长度；若提供 pair_counts，其第 1 个元素是有效边-边对数。
 @wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
 def cloth_ee_gradient(
     x: wp.array[wp.vec3], current: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
@@ -437,6 +541,16 @@ def cloth_ee_gradient(
         row += stride
 
 
+# 单条轨迹求值所需的全部状态打包成 Warp 结构体，既可单个传参，也可组成数组批量传参。
+# 字段分组：
+# - count: 本轨迹需要处理的索引上限（max(顶点/面/hinge 数, 接触对数)）；
+# - 标量参数: gravity、body_radius、cloth_radius、edge_epsilon、dt、epsilon、
+#   mu/bulk/slope、body_friction/cloth_friction、body_k/cloth_k；
+# - 位置: x（当前候选）、inertial（惯性预测）、current（上一步位置）；
+# - 顶点质量与布料拓扑: mass、faces、dm、area、hinges、bending_weight、edges；
+# - 布料接触对: vertices/face_ids（顶点-三角形）与 first_edges/second_edges（边-边）；
+# - 刚体接触: points/body_displacement/normals（第 0 维顶点，第 1 维形状）；
+# - 输出: values（8 行能量表）、gradients（8 行逐顶点梯度表）、summed_gradient（总梯度）。
 @wp.struct
 class EnergyTrajectory:
     count: int
@@ -475,6 +589,10 @@ class EnergyTrajectory:
     summed_gradient: wp.array[wp.vec3]
 
 
+# 对一条轨迹按同一 index 分派到四类基元：
+# index 小于对应基元数量时分别处理顶点、面（拉伸）、hinge（弯曲）和布料接触对。
+# 布料接触仅当 cloth_k != 0 且 index < 顶点对数 + 边对数 时执行。
+# gradients 参数控制是否写入梯度（values 始终写入）。
 @wp.func
 def trajectory_energy(index: int, t: EnergyTrajectory, gradients: bool):
     if index < t.x.shape[0]:
@@ -492,6 +610,8 @@ def trajectory_energy(index: int, t: EnergyTrajectory, gradients: bool):
                      t.cloth_friction, t.epsilon, t.edge_epsilon, t.values, t.gradients, gradients)
 
 
+# 与 trajectory_energy 相同的索引分派，但只累加梯度到 summed_gradient，不写 values。
+# 供批量训练路径中的 _physical_gradient_batch kernel 使用。
 @wp.func
 def trajectory_gradient(index: int, t: EnergyTrajectory):
     if index < t.x.shape[0]:
@@ -528,6 +648,10 @@ def trajectory_gradient(index: int, t: EnergyTrajectory):
                 t.cloth_radius, t.cloth_k, t.cloth_friction, t.epsilon, t.summed_gradient)
 
 
+# 同时计算能量与梯度（批量路径的 total_and_gradient 使用）：
+# 所有基元的能量都累加到 values 的第 0 行、列 index % values.shape[1]。
+# 惯性/重力/拉伸/弯曲/接触的梯度写入 summed_gradient；布料接触仅在激活时累加梯度，非有限能量仍会传播。
+# 仅当 e_sum 非零或非有限时才做原子加，避免大量零贡献的原子操作。
 @wp.func
 def trajectory_total_energy(index: int, t: EnergyTrajectory):
     e_sum = float(0.0)
@@ -582,11 +706,14 @@ def trajectory_total_energy(index: int, t: EnergyTrajectory):
         wp.atomic_add(t.values, 0, index % t.values.shape[1], e_sum)
 
 
+# 轨迹能量 kernel（不计算梯度）：grid_stride=True 允许调用方通过 max_blocks 限制块数；
+# 当前 KernelLauncher 未设置上限（max_blocks=0），网格仍按 count 展开，每个索引交给 trajectory_energy。
 @wp.kernel(grid_stride=True)
 def physical_values(t: EnergyTrajectory):
     trajectory_energy(wp.tid(), t, False)
 
 
+# 轨迹能量 kernel（同时写梯度）：每个索引调用 trajectory_energy(..., gradients=True)。
 @wp.kernel(grid_stride=True)
 def physical_energy(t: EnergyTrajectory):
     trajectory_energy(wp.tid(), t, True)
