@@ -111,6 +111,16 @@ python infer.py --config examples/configs/beam-stiffness-ratio.yaml --weights ch
 python render.py outputs/beam-stiffness-ratio
 ```
 
+### Blender Export
+
+As an alternative to rendering a video with `render.py`, [`render_blender.py`](render_blender.py) exports a rollout as an animated Blender scene. Run it on any output of `infer.py`:
+
+```bash
+blender -b -P render_blender.py -- outputs/breakdancing
+```
+
+Then open `outputs/breakdancing/rollout.blend`. Keep the `rollout_cache/` folder next to it, since it holds the animation.
+
 ## Training
 
 ### Training Data
@@ -171,7 +181,8 @@ nedo/
 ├── prepare_data.py     # Training data preparation entrypoint
 ├── train.py            # Training entrypoint
 ├── infer.py            # Inference entrypoint
-└── render.py           # Rollout renderer
+├── render.py           # Rollout renderer
+└── render_blender.py   # Rollout export to Blender
 ```
 
 ## Citation
