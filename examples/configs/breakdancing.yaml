@@ -7,6 +7,11 @@ physics:
 solver:
   iterations: 15
 attachment_stiffness: 1000.0
+deformable_body:
+  target_stiffness: 100.0
+  membrane_stiffness: 800.0
+  regularization: membrane
+  query_radius_scale: 1.2
 save_stride: 10
 check_stride: 60
 exclude_hand_contact: true

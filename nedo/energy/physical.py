@@ -12,7 +12,7 @@ from ..config import SolverConfig
 from ..warp_utils import KernelLauncher, from_torch, warp_stream
 from .kernels import (
     EnergyTrajectory,
-    build_primitive_spheres,
+    build_primitive_boxes,
     cloth_ee_gradient,
     cloth_vt_gradient,
     elasticity_gradient,
@@ -118,7 +118,7 @@ class Energy:
         # bins 是逐项能量表的值列宽，需覆盖顶点、面、hinge 三类基元的最大数量。
         self.bins = max(len(model.rest), len(model.faces), len(model.bending_indices))
         # contact_launch_size 限制布料接触梯度 kernel 的网格规模。
-        self.contact_launch_size = sm_count * 16 * 256
+        self.contact_launch_size = sm_count * 12 * 256
         if sm_count == 0:  # the CPU reports 0 SMs, which made the contact gradient launch empty
             # CPU 设备上报 sm_count==0；若据此计算会得到 0 个线程，故退化为足够大的上限，
             # 实际 stride 仍由 min(对数, 该值) 决定。
@@ -129,17 +129,34 @@ class Energy:
 
         # 预先建立各类“缺失输入”的空数组，避免每次调用重新分配。
         # _empty_grad_table 形状 (0,0,3)；包装为 vec3 后 _empty_planes 形状 (0,0)，使 points.shape[0]==0，kernel 中跳过刚体接触。
+        dev = model.rest.device
         self._empty_grad_table = model.rest.new_empty((0, 0, 3))
         self._empty_grad_1d = from_torch(model.rest.new_empty((0, 3)), dtype=wp.vec3)
         self._empty_planes = from_torch(self._empty_grad_table, dtype=wp.vec3)
         self._empty_indices = from_torch(model.faces.new_empty(0, dtype=torch.int32))
         self._empty_counts = from_torch(model.faces.new_empty(0, dtype=torch.int32))
-        self._empty_spheres = from_torch(model.rest.new_empty((0, 4)), dtype=wp.vec4)
-        # 面/边包围球缓冲：长度固定，内容每次布接触梯度前由 build_primitive_spheres 刷新。
-        self._face_spheres = model.rest.new_empty((len(model.faces), 4))
-        self._edge_spheres = model.rest.new_empty((len(model.edges), 4))
-        self._face_spheres_wp = from_torch(self._face_spheres, dtype=wp.vec4)
-        self._edge_spheres_wp = from_torch(self._edge_spheres, dtype=wp.vec4)
+        # 接触下界/hash 复用的空辅助数组（vector 与 face/edge 共用 hx / hyz 布局）。
+        self._empty_hx = from_torch(torch.empty(0, dtype=torch.int32, device=dev))
+        self._empty_hyz = from_torch(torch.empty((0, 2), dtype=torch.int32, device=dev), dtype=wp.vec2i)
+        # 漂移统计缓冲：首两项计数，中间 6 项为 float 位模式表示的 min/max 统计，末 4 项保留。
+        self._drift_stats = torch.tensor(
+            [0, 0, 0x7F800000, 0x7F800000, 0x7F800000, -0x7F800001, -0x7F800001, -0x7F800001, 0, 0, 0, 0],
+            dtype=torch.int32, device=dev,
+        )
+        self._drift_stats_wp = from_torch(self._drift_stats)
+        # 顶点/面/边各自的 hash 单元与包围盒的复用缓冲（hx 为单值，hyz 为二维）。
+        self._vert_hx = torch.empty(len(model.rest), dtype=torch.int32, device=dev)
+        self._vert_hyz = torch.empty((len(model.rest), 2), dtype=torch.int32, device=dev)
+        self._face_hx = torch.empty(len(model.faces), dtype=torch.int32, device=dev)
+        self._face_hyz = torch.empty((len(model.faces), 2), dtype=torch.int32, device=dev)
+        self._edge_hx = torch.empty(len(model.edges), dtype=torch.int32, device=dev)
+        self._edge_hyz = torch.empty((len(model.edges), 2), dtype=torch.int32, device=dev)
+        self._vert_hx_wp = from_torch(self._vert_hx)
+        self._vert_hyz_wp = from_torch(self._vert_hyz, dtype=wp.vec2i)
+        self._face_hx_wp = from_torch(self._face_hx)
+        self._face_hyz_wp = from_torch(self._face_hyz, dtype=wp.vec2i)
+        self._edge_hx_wp = from_torch(self._edge_hx)
+        self._edge_hyz_wp = from_torch(self._edge_hyz, dtype=wp.vec2i)
 
         # Keep backing int32 tensors alive for static Warp array views.
         # 保持这些底层 contiguous 张量（其中索引为 int32）的 Python 引用：Warp 数组视图与 KernelLauncher
@@ -248,11 +265,12 @@ class Energy:
 
     # 对外梯度入口（no_grad）：依次启动顶点（惯性/重力/刚体接触）、
     # 布料弹性（拉伸+弯曲）和布料接触（VT/EE）kernel，综合写入 gradient（顶点项覆写，其余原子累加）。
-    # body_stiffness/cloth_stiffness 可覆盖配置中的刚度；pair_counts 为可选的动态有效计数。
+    # body_stiffness/cloth_stiffness 可覆盖配置中的刚度；pair_counts 为可选的动态有效计数；
+    # reference 为可选参考位置，提供时接触对按 bucket 分区加速遍历。
     @torch.no_grad()
     def gradient(self, candidate, inertial, current, body_contact=None,
                  *, cloth_pairs, cloth_stiffness=None, body_stiffness=None,
-                 pair_counts=None):
+                 pair_counts=None, reference=None):
         model = self.model
         config = model.config
         material = model.material
@@ -289,7 +307,8 @@ class Energy:
                 len(candidate),
                 inputs=[
                     x, inertia, previous, mass, config.dt, config.gravity,
-                    *body, config.body_contact_radius, body_k, material.friction, epsilon, grad_arg,
+                    *body, config.body_contact_radius, body_k, material.friction, epsilon,
+                    grad_arg, self._drift_stats_wp,
                 ],
             )
             # 布料弹性梯度：一个 kernel 同时处理面（拉伸）与 hinge（弯曲），
@@ -301,20 +320,47 @@ class Energy:
                     elastic_count,
                     inputs=[x, faces, dm, area, hinges, bending_weight, material.tri_ke, bulk, slope, grad_arg],
                 )
-            # 布料自接触梯度：先构建面/边包围球，再用“线程数=min(配对容量, contact_launch_size)”的手动 stride 循环处理 VT 与 EE 对。
+            # 布料自接触梯度：先构建顶点/面/边包围盒，再用“线程数=min(配对容量, contact_launch_size)”的手动 stride 循环处理 VT 与 EE 对。
             if cloth_pairs is not None and cloth_k != 0.0:
                 # pair_counts 是可选动态计数缓冲（按调用方式推断来自 graph 路径）：
                 # [0] 为有效 VT 对数，[1] 为有效 EE 对数；为空时使用缓冲区全长。
                 counts = self._empty_counts if pair_counts is None else pair_counts
                 vt_cap = len(cloth_pairs.vertex_ids)
                 ee_cap = len(cloth_pairs.edge_a)
+                # 若接触对带有 bucket 元数据且 reference 长度匹配，则启用按 bucket 分区的加速路径。
+                use_buckets = (
+                    cloth_pairs.bucket_ends is not None
+                    and cloth_pairs.bucket_radius > 0.0
+                    and reference is not None
+                    and len(reference) == len(candidate)
+                )
+                ref_arg = (reference, wp.vec3) if use_buckets else self._empty_grad_1d
+                b_ends = cloth_pairs.bucket_ends if use_buckets else self._empty_counts
+                b_rad = float(cloth_pairs.bucket_radius) if use_buckets else 0.0
                 if vt_cap or ee_cap:
-                    # 只为实际存在的配对数构建对应包围球；不需要的一侧传空数组。
-                    fs_wp = self._face_spheres_wp if vt_cap else self._empty_spheres
-                    es_wp = self._edge_spheres_wp if ee_cap else self._empty_spheres
-                    prim_dim = max(len(model.faces) if vt_cap else 0, len(model.edges) if ee_cap else 0)
+                    # 只为实际存在的配对数选择对应缓冲；不需要的一侧传空数组。
+                    vhx_wp = self._vert_hx_wp if vt_cap else self._empty_hx
+                    vhyz_wp = self._vert_hyz_wp if vt_cap else self._empty_hyz
+                    fhx_wp = self._face_hx_wp if vt_cap else self._empty_hx
+                    fhyz_wp = self._face_hyz_wp if vt_cap else self._empty_hyz
+                    ehx_wp = self._edge_hx_wp if ee_cap else self._empty_hx
+                    ehyz_wp = self._edge_hyz_wp if ee_cap else self._empty_hyz
+                    # prim_dim 向上取整到 256 的倍数，覆盖顶点、面、边三类基元的构建。
+                    prim_raw = max(
+                        len(candidate) if (use_buckets or vt_cap) else 0,
+                        len(model.faces) if vt_cap else 0,
+                        len(model.edges) if ee_cap else 0,
+                    )
+                    prim_dim = ((prim_raw + 255) // 256) * 256
+                    # 构建局部包围盒与 hash 单元（先于接触梯度 kernel）。
                     self.launcher.launch(
-                        build_primitive_spheres, prim_dim, inputs=[x, faces, edges, fs_wp, es_wp],
+                        build_primitive_boxes,
+                        prim_dim,
+                        inputs=[
+                            x, ref_arg, faces, edges,
+                            vhx_wp, vhyz_wp, fhx_wp, fhyz_wp, ehx_wp, ehyz_wp,
+                            config.cloth_contact_radius, self._drift_stats_wp,
+                        ],
                     )
                 if vt_cap:
                     # stride 限制单个线程处理的对数跨度，从而限制网格规模。
@@ -323,9 +369,10 @@ class Energy:
                         cloth_vt_gradient,
                         stride,
                         inputs=[
-                            x, previous, faces, fs_wp,
+                            x, previous, faces, vhx_wp, vhyz_wp, fhx_wp, fhyz_wp,
                             cloth_pairs.vertex_ids, cloth_pairs.face_ids,
-                            config.cloth_contact_radius, cloth_k, cloth_friction, epsilon, counts, stride, grad_arg,
+                            config.cloth_contact_radius, cloth_k, cloth_friction, epsilon,
+                            counts, self._drift_stats_wp, b_ends, b_rad, stride, grad_arg,
                         ],
                     )
                 if ee_cap:
@@ -335,10 +382,11 @@ class Energy:
                         cloth_ee_gradient,
                         stride,
                         inputs=[
-                            x, previous, edges, es_wp,
+                            x, previous, edges, ehx_wp, ehyz_wp,
                             cloth_pairs.edge_a, cloth_pairs.edge_b,
                             config.cloth_contact_radius, cloth_k, cloth_friction, epsilon,
-                            self.solver_config.edge_eps, counts, stride, grad_arg,
+                            self.solver_config.edge_eps, counts, self._drift_stats_wp, b_ends, b_rad,
+                            stride, grad_arg,
                         ],
                     )
         return gradient

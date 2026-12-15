@@ -71,6 +71,8 @@ class ContactPairs:
     edge_a: torch.Tensor
     # 边-边对中第二条边的编号。
     edge_b: torch.Tensor
+    bucket_ends: torch.Tensor | None = None
+    bucket_radius: float = 0.0
 
     # 按固定顺序返回四个索引张量，便于作为内核参数批量传递。
     def tensors(self):

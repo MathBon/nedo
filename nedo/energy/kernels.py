@@ -379,18 +379,34 @@ def cloth_energy(
             wp.atomic_add(gradients, _CLOTH_FRICTION, ids[corner], weights[corner] * slip_gradient)
 
 
+_ORD_POS_INF = wp.constant(0x7F800000)
+_ORD_NEG_INF = wp.constant(-0x7F800001)
+
+
 # 推理/求解用快速路径：每个线程处理一个顶点，一次性写出惯性、重力与刚体接触/摩擦梯度。
 # 公式与 vertex_energy 一致，但不写 values 表；body 查询为空时跳过接触项。
-# 每个顶点只写一次 gradient[i]，因此调用前无需清零。
+# 每个顶点只写一次 gradient[i]，因此调用前无需清零；线程 0 另外初始化 drift_stats 的统计量。
 @wp.kernel(module="unique", module_options={"enable_backward": False})
 def vertex_gradient(
     x: wp.array[wp.vec3], inertial: wp.array[wp.vec3], current: wp.array[wp.vec3],
     mass: wp.array[float], dt: float, gravity: float,
     points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
     body_radius: float, body_stiffness: float, friction: float, epsilon: float,
-    gradient: wp.array[wp.vec3],
+    gradient: wp.array[wp.vec3], drift_stats: wp.array[wp.int32],
 ):
     i = wp.tid()
+    if i == 0 and drift_stats.shape[0] >= 11:
+        drift_stats[0] = 0
+        drift_stats[1] = 0
+        drift_stats[2] = _ORD_POS_INF
+        drift_stats[3] = _ORD_POS_INF
+        drift_stats[4] = _ORD_POS_INF
+        drift_stats[5] = _ORD_NEG_INF
+        drift_stats[6] = _ORD_NEG_INF
+        drift_stats[7] = _ORD_NEG_INF
+        drift_stats[8] = 0
+        drift_stats[9] = 0
+        drift_stats[10] = 0
     total = mass[i] * (x[i] - inertial[i]) / (dt * dt)
     total[1] += gravity * mass[i]
     if points.shape[0] > 0:
@@ -429,29 +445,211 @@ def elasticity_gradient(
         wp.atomic_add(gradient, h3, gl)
 
 
-# 为面与边构建包围球（broad phase）：面球心取 AABB 中心、半径取最远顶点距离；
-# 边球心取中点、半径取半边长；均附加与坐标量级相关的 1e-5*mag 余量，
-# 供布料接触梯度 kernel 先用点-球（VT）或球-球（EE）距离快速排除远处基元。
-@wp.kernel(module="unique", module_options={"enable_backward": False})
-def build_primitive_spheres(
-    x: wp.array[wp.vec3], faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
-    face_spheres: wp.array[wp.vec4], edge_spheres: wp.array[wp.vec4],
+# 把保守包围盒的 x 方向下界 lo[0] 与上界 hi[0] 打包为两个按序编码的 fp16
+# （下界向 -inf 取整、上界向 +inf 取整），共占一个 int32；非 CUDA 编译返回 0。
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    uint16_t lx, hx;
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(lx) : "f"(lo[0]));
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hx) : "f"(-hi[0]));
+    return (int32_t)((uint32_t)lx | ((uint32_t)hx << 16u));
+#else
+    return 0;
+#endif
+""")
+def _pack_contact_hx(lo: wp.vec3, hi: wp.vec3) -> wp.int32: ...
+
+
+# 与 _pack_contact_hx 相同，但打包 y、z 两个方向的下界/上界到 vec2i。
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    uint16_t ly, hy, lz, hz;
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(ly) : "f"(lo[1]));
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hy) : "f"(-hi[1]));
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(lz) : "f"(lo[2]));
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hz) : "f"(-hi[2]));
+    uint32_t py = (uint32_t)ly | ((uint32_t)hy << 16u);
+    uint32_t pz = (uint32_t)lz | ((uint32_t)hz << 16u);
+    return wp::vec2i((int32_t)py, (int32_t)pz);
+#else
+    return wp::vec2i(0, 0);
+#endif
+""")
+def _pack_contact_hyz(lo: wp.vec3, hi: wp.vec3) -> wp.vec2i: ...
+
+
+# 用 fp16x2 比较指令判断两个 x 方向区间是否分离（不重叠）；返回 1 表示分离、0 表示可能重叠。
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    uint32_t a0 = (uint32_t)hx0;
+    uint32_t c0 = __byte_perm((uint32_t)hx1, 0u, 0x1032u) ^ 0x80008000u;
+    uint32_t r0;
+    asm("set.gt.f16x2.f16x2 %0, %1, %2;" : "=r"(r0) : "r"(a0), "r"(c0));
+    return (r0 != 0u) ? 1 : 0;
+#else
+    return 0;
+#endif
+""")
+def _hx_separated(hx0: wp.int32, hx1: wp.int32) -> wp.int32: ...
+
+
+# 用 fp16x2 比较判断两组 y、z 方向区间是否分离；任一方向分离即返回 1。
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    uint32_t a1 = (uint32_t)hyz0[0];
+    uint32_t c1 = __byte_perm((uint32_t)hyz1[0], 0u, 0x1032u) ^ 0x80008000u;
+    uint32_t a2 = (uint32_t)hyz0[1];
+    uint32_t c2 = __byte_perm((uint32_t)hyz1[1], 0u, 0x1032u) ^ 0x80008000u;
+    uint32_t r1, r2;
+    asm("set.gt.f16x2.f16x2 %0, %1, %2;" : "=r"(r1) : "r"(a1), "r"(c1));
+    asm("set.gt.f16x2.f16x2 %0, %1, %2;" : "=r"(r2) : "r"(a2), "r"(c2));
+    return ((r1 | r2) != 0u) ? 1 : 0;
+#else
+    return 0;
+#endif
+""")
+def _hyz_separated(hyz0: wp.vec2i, hyz1: wp.vec2i) -> wp.int32: ...
+
+
+# 打包每个顶点的 fp16 保守包围盒（vert_hx/vert_hyz），并用 warp shuffle 归约
+# 相对 reference 的漂移统计（最大 d^2、坐标尺度、位移 AABB），原子写入 drift_stats。
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    if (idx < vert_hx.shape[0]) {
+        wp::vec3 p = x.data[idx];
+        uint16_t lx, hx, ly, hy, lz, hz;
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(lx) : "f"(p[0]));
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hx) : "f"(-p[0]));
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(ly) : "f"(p[1]));
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hy) : "f"(-p[1]));
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(lz) : "f"(p[2]));
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hz) : "f"(-p[2]));
+        vert_hx.data[idx] = (int32_t)((uint32_t)lx | ((uint32_t)hx << 16u));
+        vert_hyz.data[idx] = wp::vec2i(
+            (int32_t)((uint32_t)ly | ((uint32_t)hy << 16u)),
+            (int32_t)((uint32_t)lz | ((uint32_t)hz << 16u)));
+    }
+    if (reference.shape[0] == 0) return;
+    auto f_to_ord = [](float f) {
+        int bits = __float_as_int(f);
+        return (bits >= 0) ? bits : (bits ^ 0x7FFFFFFF);
+    };
+    float d2 = 0.0f, sc = 1.0f;
+    float lx = INFINITY, ly = INFINITY, lz = INFINITY;
+    float hx = -INFINITY, hy = -INFINITY, hz = -INFINITY;
+    if (idx < reference.shape[0]) {
+        wp::vec3 p = x.data[idx];
+        wp::vec3 ref = reference.data[idx];
+        float rx = p[0] - ref[0], ry = p[1] - ref[1], rz = p[2] - ref[2];
+        d2 = rx * rx + ry * ry + rz * rz;
+        lx = hx = rx; ly = hy = ry; lz = hz = rz;
+        sc = fmaxf(1.0f, fmaxf(fabsf(p[0]), fmaxf(fabsf(p[1]), fabsf(p[2]))));
+        if (!isfinite(d2)) { d2 = INFINITY; lx = ly = lz = -INFINITY; hx = hy = hz = INFINITY; }
+        if (!isfinite(sc)) sc = INFINITY;
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        d2 = fmaxf(d2, __shfl_xor_sync(0xFFFFFFFFu, d2, offset));
+        sc = fmaxf(sc, __shfl_xor_sync(0xFFFFFFFFu, sc, offset));
+        lx = fminf(lx, __shfl_xor_sync(0xFFFFFFFFu, lx, offset));
+        ly = fminf(ly, __shfl_xor_sync(0xFFFFFFFFu, ly, offset));
+        lz = fminf(lz, __shfl_xor_sync(0xFFFFFFFFu, lz, offset));
+        hx = fmaxf(hx, __shfl_xor_sync(0xFFFFFFFFu, hx, offset));
+        hy = fmaxf(hy, __shfl_xor_sync(0xFFFFFFFFu, hy, offset));
+        hz = fmaxf(hz, __shfl_xor_sync(0xFFFFFFFFu, hz, offset));
+    }
+    if ((threadIdx.x & 31) == 0) {
+        if (d2 > 0.0f) atomicMax(drift_stats.data + 0, __float_as_int(d2));
+        atomicMax(drift_stats.data + 1, __float_as_int(sc));
+        if (isfinite(lx)) {
+            atomicMin(drift_stats.data + 2, f_to_ord(lx));
+            atomicMin(drift_stats.data + 3, f_to_ord(ly));
+            atomicMin(drift_stats.data + 4, f_to_ord(lz));
+            atomicMax(drift_stats.data + 5, f_to_ord(hx));
+            atomicMax(drift_stats.data + 6, f_to_ord(hy));
+            atomicMax(drift_stats.data + 7, f_to_ord(hz));
+        }
+    }
+#endif
+""")
+def _update_drift_and_vert_boxes(idx: wp.int32, x: wp.array[wp.vec3], reference: wp.array[wp.vec3],
+                                 vert_hx: wp.array[wp.int32], vert_hyz: wp.array[wp.vec2i],
+                                 drift_stats: wp.array[wp.int32]): ...
+
+
+# 根据 drift_stats 估计本步顶点漂移上界，结合接触半径与浮点容差得到 cutoff，
+# 在 16 个预先排序的 bucket 边界中二分查找（实际为手写 4 级分支）合适的截断上限，
+# 使后续只处理可能发生接触的候选对（VT 用前 16 个边界，EE 用后 16 个）。
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    if (bucket_ends.shape[0] < 32 || bucket_radius <= 0.0f) return total;
+    float d2 = __int_as_float(drift_stats.data[0]);
+    float sc = __int_as_float(drift_stats.data[1]);
+    if (!isfinite(d2) || !isfinite(sc)) return total;
+    auto ord_to_f = [](int o) { return __int_as_float((o >= 0) ? o : (o ^ 0x7FFFFFFF)); };
+    float wx = ord_to_f(drift_stats.data[5]) - ord_to_f(drift_stats.data[2]);
+    float wy = ord_to_f(drift_stats.data[6]) - ord_to_f(drift_stats.data[3]);
+    float wz = ord_to_f(drift_stats.data[7]) - ord_to_f(drift_stats.data[4]);
+    float w_rel = sqrtf(fmaxf(0.0f, wx * wx + wy * wy + wz * wz));
+    float d_bound = 2.0f * sqrtf(d2);
+    if (isfinite(w_rel) && w_rel < d_bound) d_bound = w_rel;
+    float eps = fmaxf(1.0e-6f, 4.0f * 1.1920929e-7f * sc);
+    float cutoff = (contact_radius + d_bound) * 1.001f + 48.0f * eps + 1.0e-5f * sc;
+    static const float fracs[16] = {
+        0.0f, 0.10f, 0.15f, 0.20f, 0.25f, 0.30f, 0.36f, 0.42f,
+        0.48f, 0.54f, 0.60f, 0.66f, 0.72f, 0.78f, 0.85f, 0.92f
+    };
+    int k = 0;
+    if (fracs[k + 8] * bucket_radius <= cutoff) k += 8;
+    if (fracs[k + 4] * bucket_radius <= cutoff) k += 4;
+    if (fracs[k + 2] * bucket_radius <= cutoff) k += 2;
+    if (fracs[k + 1] * bucket_radius <= cutoff) k += 1;
+    int lim = bucket_ends.data[(is_ee ? 16 : 0) + k];
+    return (lim < total) ? lim : total;
+#else
+    return total;
+#endif
+""")
+def _contact_bucket_limit(drift_stats: wp.array[wp.int32], bucket_ends: wp.array[wp.int32],
+                          bucket_radius: wp.float32, contact_radius: wp.float32,
+                          is_ee: wp.int32, total: wp.int32) -> wp.int32: ...
+
+
+# 为面与边构建 fp16 量化保守包围盒（broad phase）：先更新顶点盒与漂移统计，
+# 再用各基元顶点 AABB 加余量（面：radius + 48*separation_eps + 1e-5*mag；
+# 边：0.5*radius + 24*separation_eps + 1e-5*mag）打包成 hi/lo fp16 区间，
+# 供布料接触梯度 kernel 先用区间比较快速排除远处基元。
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def build_primitive_boxes(
+    x: wp.array[wp.vec3], reference: wp.array[wp.vec3],
+    faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
+    vert_hx: wp.array[wp.int32], vert_hyz: wp.array[wp.vec2i],
+    face_hx: wp.array[wp.int32], face_hyz: wp.array[wp.vec2i],
+    edge_hx: wp.array[wp.int32], edge_hyz: wp.array[wp.vec2i],
+    radius: float, drift_stats: wp.array[wp.int32],
 ):
     idx = wp.tid()
-    if idx < face_spheres.shape[0]:
+    _update_drift_and_vert_boxes(idx, x, reference, vert_hx, vert_hyz, drift_stats)
+    if idx < face_hx.shape[0]:
         a, b, c = x[faces[idx, 0]], x[faces[idx, 1]], x[faces[idx, 2]]
         lo = wp.min(a, wp.min(b, c))
         hi = wp.max(a, wp.max(b, c))
-        center = 0.5 * (lo + hi)
-        r = wp.max(wp.length(a - center), wp.max(wp.length(b - center), wp.length(c - center)))
         mag = wp.max(1.0, wp.max(wp.max(wp.abs(lo)), wp.max(wp.abs(hi))))
-        face_spheres[idx] = wp.vec4(center[0], center[1], center[2], r + 1.0e-5 * mag)
-    if idx < edge_spheres.shape[0]:
+        pad = radius + 48.0 * separation_eps(mag + radius) + 1.0e-5 * mag
+        p = wp.vec3(pad, pad, pad)
+        blo, bhi = lo - p, hi + p
+        face_hx[idx] = _pack_contact_hx(blo, bhi)
+        face_hyz[idx] = _pack_contact_hyz(blo, bhi)
+    if idx < edge_hx.shape[0]:
         ea, eb = x[edges[idx, 0]], x[edges[idx, 1]]
-        ec = 0.5 * (ea + eb)
-        er = 0.5 * wp.length(eb - ea)
-        emag = wp.max(1.0, wp.max(wp.max(wp.abs(ea)), wp.max(wp.abs(eb))))
-        edge_spheres[idx] = wp.vec4(ec[0], ec[1], ec[2], er + 1.0e-5 * emag)
+        lo = wp.min(ea, eb)
+        hi = wp.max(ea, eb)
+        mag = wp.max(1.0, wp.max(wp.max(wp.abs(lo)), wp.max(wp.abs(hi))))
+        pad = 0.5 * radius + 24.0 * separation_eps(mag + radius) + 1.0e-5 * mag
+        p = wp.vec3(pad, pad, pad)
+        blo, bhi = lo - p, hi + p
+        edge_hx[idx] = _pack_contact_hx(blo, bhi)
+        edge_hyz[idx] = _pack_contact_hyz(blo, bhi)
 
 
 # 布料接触梯度散射的公共部分：重新计算接触项，激活时把 contact_force+slip_gradient
@@ -472,72 +670,158 @@ def _scatter_contact_gradient(
 
 
 # 顶点-三角形接触梯度的手动 stride 循环 kernel：pair 从 wp.tid() 开始，以 stride 递增直到上限。
-# 先用面包围球做粗剔除（顶点到球心距离 <= 球半径 + 接触半径），
-# 再调用 _vt_cull_and_closest 做精确剔除并散射梯度。
-# vertex_count 默认是 pairs.vertex_ids 的长度；若提供 pair_counts（按调用方式推断：
+# 先用顶点与面的 fp16 包围盒区间做粗剔除，再调用 _contact_bucket_limit 按漂移上界截断对数，
+# 最后调用 _vt_cull_and_closest 做精确剔除并散射梯度。
+# vertex_count 默认是 vertices.shape[0]；若提供 pair_counts（按调用方式推断：
 # graph 路径把动态有效计数写入该缓冲），其第 0 个元素是本次有效的顶点-三角形对数。
 # stride 由 Python 侧限制为 min(对数, contact_launch_size)，从而限制网格规模。
 @wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
 def cloth_vt_gradient(
     x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
-    face_spheres: wp.array[wp.vec4],
+    vert_hx: wp.array[wp.int32], vert_hyz: wp.array[wp.vec2i],
+    face_hx: wp.array[wp.int32], face_hyz: wp.array[wp.vec2i],
     vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
     radius: float, stiffness: float, friction: float, epsilon: float,
-    pair_counts: wp.array[int], stride: int, gradient: wp.array[wp.vec3],
+    pair_counts: wp.array[int], drift_stats: wp.array[wp.int32],
+    bucket_ends: wp.array[wp.int32], bucket_radius: float,
+    stride: int, gradient: wp.array[wp.vec3],
 ):
     vertex_count = vertices.shape[0]
     if pair_counts.shape[0] > 0:
         vertex_count = int(pair_counts[0])
+    vertex_count = _contact_bucket_limit(drift_stats, bucket_ends, bucket_radius, radius, 0, vertex_count)
     pair = wp.tid()
     while pair < vertex_count:
         v_id = int(vertices[pair])
         face = int(face_ids[pair])
-        point = x[v_id]
-        fs = face_spheres[face]
-        dx, dy, dz = point[0] - fs[0], point[1] - fs[1], point[2] - fs[2]
-        r_lim = fs[3] + radius
-        if dx * dx + dy * dy + dz * dz <= r_lim * r_lim:
-            ids = wp.vec4i(v_id, faces[face, 0], faces[face, 1], faces[face, 2])
-            hit, separation, bary = _vt_cull_and_closest(point, x[ids[1]], x[ids[2]], x[ids[3]], radius)
-            if hit:
-                weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
-                _scatter_contact_gradient(
-                    separation, ids, weights, x, current,
-                    radius, stiffness, friction, epsilon, gradient)
+        if _hx_separated(vert_hx[v_id], face_hx[face]) == 0:
+            if _hyz_separated(vert_hyz[v_id], face_hyz[face]) == 0:
+                ids = wp.vec4i(v_id, faces[face, 0], faces[face, 1], faces[face, 2])
+                hit, separation, bary = _vt_cull_and_closest(x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius)
+                if hit:
+                    weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
+                    _scatter_contact_gradient(
+                        separation, ids, weights, x, current,
+                        radius, stiffness, friction, epsilon, gradient)
         pair += stride
 
 
 # 边-边接触梯度的手动 stride 循环 kernel：row 从 wp.tid() 开始，以 stride 递增直到上限。
-# 先用两条边的包围球做粗剔除（球心距 <= 两球半径之和 + 接触半径），
-# 再调用 _ee_cull_and_closest 做精确剔除并散射梯度。
-# edge_count 默认是 first_edges 的长度；若提供 pair_counts，其第 1 个元素是有效边-边对数。
+# 先用两条边的 fp16 包围盒区间做粗剔除，再调用 _contact_bucket_limit 按漂移上界截断对数，
+# 最后调用 _ee_cull_and_closest 做精确剔除并散射梯度。
+# edge_count 默认是 first_edges.shape[0]；若提供 pair_counts，其第 1 个元素是有效边-边对数。
 @wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
 def cloth_ee_gradient(
     x: wp.array[wp.vec3], current: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
-    edge_spheres: wp.array[wp.vec4],
+    edge_hx: wp.array[wp.int32], edge_hyz: wp.array[wp.vec2i],
     first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
     radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float,
-    pair_counts: wp.array[int], stride: int, gradient: wp.array[wp.vec3],
+    pair_counts: wp.array[int], drift_stats: wp.array[wp.int32],
+    bucket_ends: wp.array[wp.int32], bucket_radius: float,
+    stride: int, gradient: wp.array[wp.vec3],
 ):
     edge_count = first_edges.shape[0]
     if pair_counts.shape[0] > 0:
         edge_count = int(pair_counts[1])
+    edge_count = _contact_bucket_limit(drift_stats, bucket_ends, bucket_radius, radius, 1, edge_count)
     row = wp.tid()
     while row < edge_count:
         first, second = int(first_edges[row]), int(second_edges[row])
-        s0 = edge_spheres[first]
-        s1 = edge_spheres[second]
-        dx, dy, dz = s0[0] - s1[0], s0[1] - s1[1], s0[2] - s1[2]
-        r_lim = s0[3] + s1[3] + radius
-        if dx * dx + dy * dy + dz * dz <= r_lim * r_lim:
-            ids = wp.vec4i(edges[first, 0], edges[first, 1], edges[second, 0], edges[second, 1])
-            hit, separation, st = _ee_cull_and_closest(
-                x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
-            if hit:
-                weights = wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
-                _scatter_contact_gradient(
-                    separation, ids, weights, x, current,
-                    radius, stiffness, friction, epsilon, gradient)
+        if _hx_separated(edge_hx[first], edge_hx[second]) == 0:
+            if _hyz_separated(edge_hyz[first], edge_hyz[second]) == 0:
+                ids = wp.vec4i(edges[first, 0], edges[first, 1], edges[second, 0], edges[second, 1])
+                hit, separation, st = _ee_cull_and_closest(
+                    x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
+                if hit:
+                    weights = wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
+                    _scatter_contact_gradient(
+                        separation, ids, weights, x, current,
+                        radius, stiffness, friction, epsilon, gradient)
+        row += stride
+
+
+# 布料与刚体联合的顶点-三角形接触梯度 kernel：与 cloth_vt_gradient 结构相同，
+# 通过 (v_id < nv) and (face < nf) 判断是否为布料-布料对，
+# 据此选择布料或刚体的刚度/半径/摩擦系数（刚度为零则跳过），包围盒截断用两者半径的较大值。
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def combined_vt_gradient(
+    x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
+    vert_hx: wp.array[wp.int32], vert_hyz: wp.array[wp.vec2i],
+    face_hx: wp.array[wp.int32], face_hyz: wp.array[wp.vec2i],
+    vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+    nv: int, nf: int,
+    cloth_radius: float, cloth_stiffness: float, cloth_friction: float,
+    body_radius: float, body_stiffness: float, body_friction: float,
+    epsilon: float, pair_counts: wp.array[int], drift_stats: wp.array[wp.int32],
+    bucket_ends: wp.array[wp.int32], bucket_radius: float,
+    stride: int, gradient: wp.array[wp.vec3],
+):
+    vertex_count = vertices.shape[0]
+    if pair_counts.shape[0] > 0:
+        vertex_count = int(pair_counts[0])
+    vertex_count = _contact_bucket_limit(
+        drift_stats, bucket_ends, bucket_radius, wp.max(cloth_radius, body_radius), 0, vertex_count,
+    )
+    pair = wp.tid()
+    while pair < vertex_count:
+        v_id = int(vertices[pair])
+        face = int(face_ids[pair])
+        if _hx_separated(vert_hx[v_id], face_hx[face]) == 0:
+            if _hyz_separated(vert_hyz[v_id], face_hyz[face]) == 0:
+                is_cc = (v_id < nv) and (face < nf)
+                stiffness = cloth_stiffness if is_cc else body_stiffness
+                if stiffness != 0.0:
+                    radius = cloth_radius if is_cc else body_radius
+                    friction = cloth_friction if is_cc else body_friction
+                    ids = wp.vec4i(v_id, faces[face, 0], faces[face, 1], faces[face, 2])
+                    hit, separation, bary = _vt_cull_and_closest(x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius)
+                    if hit:
+                        weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
+                        _scatter_contact_gradient(
+                            separation, ids, weights, x, current,
+                            radius, stiffness, friction, epsilon, gradient)
+        pair += stride
+
+
+# 布料与刚体联合的边-边接触梯度 kernel：与 cloth_ee_gradient 结构相同，
+# 通过 (first < ne) and (second < ne) 判断是否为布料-布料对，
+# 据此选择布料或刚体的刚度/半径/摩擦系数（刚度为零则跳过），包围盒截断用两者半径的较大值。
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def combined_ee_gradient(
+    x: wp.array[wp.vec3], current: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
+    edge_hx: wp.array[wp.int32], edge_hyz: wp.array[wp.vec2i],
+    first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
+    ne: int,
+    cloth_radius: float, cloth_stiffness: float, cloth_friction: float,
+    body_radius: float, body_stiffness: float, body_friction: float,
+    epsilon: float, edge_epsilon: float, pair_counts: wp.array[int],
+    drift_stats: wp.array[wp.int32], bucket_ends: wp.array[wp.int32], bucket_radius: float,
+    stride: int, gradient: wp.array[wp.vec3],
+):
+    edge_count = first_edges.shape[0]
+    if pair_counts.shape[0] > 0:
+        edge_count = int(pair_counts[1])
+    edge_count = _contact_bucket_limit(
+        drift_stats, bucket_ends, bucket_radius, wp.max(cloth_radius, body_radius), 1, edge_count,
+    )
+    row = wp.tid()
+    while row < edge_count:
+        first, second = int(first_edges[row]), int(second_edges[row])
+        if _hx_separated(edge_hx[first], edge_hx[second]) == 0:
+            if _hyz_separated(edge_hyz[first], edge_hyz[second]) == 0:
+                is_cc = (first < ne) and (second < ne)
+                stiffness = cloth_stiffness if is_cc else body_stiffness
+                if stiffness != 0.0:
+                    radius = cloth_radius if is_cc else body_radius
+                    friction = cloth_friction if is_cc else body_friction
+                    ids = wp.vec4i(edges[first, 0], edges[first, 1], edges[second, 0], edges[second, 1])
+                    hit, separation, st = _ee_cull_and_closest(
+                        x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
+                    if hit:
+                        weights = wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
+                        _scatter_contact_gradient(
+                            separation, ids, weights, x, current,
+                            radius, stiffness, friction, epsilon, gradient)
         row += stride
 
 

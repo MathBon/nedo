@@ -3,7 +3,6 @@
 #   contact_filter_keys        —— 按顶点邻域生成需要排除的 VT/EE 过滤键。
 #   stitch_contact_filter_keys —— 缝合场景下把缝合顶点视为同一组后重新计算过滤键。
 #   morton_mesh_permutation    —— 按 Morton 码重排顶点/面以改善空间局部性。
-from collections import defaultdict
 from itertools import chain
 
 import numpy as np
@@ -24,20 +23,50 @@ def _pair_tensor(items, device) -> torch.Tensor:
 # 返回 (edges, face_pairs, shared_edges)：edges 按边字典序排序，face_pairs/shared_edges
 # 按 hinge 发现顺序彼此对应（与 edges 的行顺序不一致，需按 shared_edges 对齐）。
 def mesh_topology(faces: torch.Tensor):
-    # adjacent: 无向边 -> 所属面 id 列表。
-    adjacent = defaultdict(list)
-    for face_id, (a, b, c) in enumerate(faces.detach().cpu().tolist()):
-        for first, second in ((a, b), (b, c), (c, a)):
-            adjacent[tuple(sorted((first, second)))].append(face_id)
+    device = faces.device
+    if not len(faces):
+        empty = torch.empty((0, 2), dtype=torch.long, device=device)
+        return empty, empty.clone(), empty.clone()
+    f = faces.detach().cpu().numpy().astype(np.int64, copy=False)
+    nf = len(f)
+    # 用长度优先的 (u, v) 键把所有有向半边归并成无向边：
+    # u < v 为排序后的端点，stride 保证不同边的键互不冲突。
+    e0 = np.concatenate((f[:, 0], f[:, 1], f[:, 2]))
+    e1 = np.concatenate((f[:, 1], f[:, 2], f[:, 0]))
+    u = np.minimum(e0, e1)
+    v = np.maximum(e0, e1)
+    face_ids = np.tile(np.arange(nf, dtype=np.int64), 3)
+    stride = int(v.max()) + 1
+    keys = u * stride + v
+    order = np.argsort(keys, kind="mergesort")
+    keys_s = keys[order]
+    u_s = u[order]
+    v_s = v[order]
+    f_s = face_ids[order]
+    first = np.empty(len(keys_s), dtype=bool)
+    first[0] = True
+    first[1:] = keys_s[1:] != keys_s[:-1]
+    starts = np.flatnonzero(first)
+    counts = np.diff(np.append(starts, len(keys_s)))
     # 非流形保护：一条边最多被两个三角形共享。
-    if any(len(pair) > 2 for pair in adjacent.values()):
+    if counts.max() > 2:
         raise ValueError("cloth edges must belong to at most two triangles")
+    edges_np = np.stack((u_s[starts], v_s[starts]), axis=1)
     # 分离 hinge 边及其两侧面；edges 覆盖所有边。
-    hinges = [(edge, pair) for edge, pair in adjacent.items() if len(pair) == 2]
-    edges = _pair_tensor(sorted(adjacent), faces.device)
-    face_pairs = _pair_tensor([pair for _, pair in hinges], faces.device)
-    shared_edges = _pair_tensor([edge for edge, _ in hinges], faces.device)
-    return edges, face_pairs, shared_edges
+    hinge_pos = starts[counts == 2]
+    if len(hinge_pos):
+        f0 = f_s[hinge_pos]
+        f1 = f_s[hinge_pos + 1]
+        face_pairs_np = np.stack((np.minimum(f0, f1), np.maximum(f0, f1)), axis=1)
+        shared_edges_np = np.stack((u_s[hinge_pos], v_s[hinge_pos]), axis=1)
+    else:
+        face_pairs_np = np.empty((0, 2), dtype=np.int64)
+        shared_edges_np = np.empty((0, 2), dtype=np.int64)
+    return (
+        torch.from_numpy(edges_np).to(device),
+        torch.from_numpy(face_pairs_np).to(device),
+        torch.from_numpy(shared_edges_np).to(device),
+    )
 
 
 # 构造 (len(elements), vertices) 的布尔 CSR 关联矩阵。

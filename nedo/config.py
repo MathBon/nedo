@@ -112,9 +112,12 @@ class SolverConfig:
     grid_row_reserve: tuple[int, int] | None = None
     # CUDA Graph 常驻接触对缓冲的最小容量 (vt, ee)。
     graph_pair_reserve: tuple[int, int] | None = None
+    collision_backend: str = "grid"
 
     # 构造后校验并规范化配置：检查初始化模式合法，把预留量统一转成 tuple。
     def __post_init__(self):
+        if self.collision_backend not in ("grid", "counting"):
+            raise ValueError(f"Unknown collision backend: {self.collision_backend!r}")
         if self.initialization not in ("inertial", "adaptive", "gravity"):
             raise ValueError(f"Unknown initialization mode: {self.initialization!r}")
         if self.grid_row_reserve is not None:

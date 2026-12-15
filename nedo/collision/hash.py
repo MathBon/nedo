@@ -11,6 +11,7 @@ import triton
 
 from ..config import SolverConfig
 from ..state import ContactPairs
+from .counting import CountingEngine
 from .hash_kernels import (
     grid_centers_extent,
     grid_keys_histogram,
@@ -143,8 +144,8 @@ class _QuerySlot:
     filter_offsets: torch.Tensor | None
     limit: int | None
     capacity: int
-    targets: torch.Tensor
-    counts: torch.Tensor
+    targets: torch.Tensor | None
+    counts: torch.Tensor | None
     kept: torch.Tensor | None = None
     offsets: torch.Tensor | None = None
 
@@ -158,7 +159,7 @@ class _QuerySlot:
 # 之后 run() 只需 copy_ + replay。VT 槽位以顶点为行、面为目标；EE 槽位以边为行、
 # 边为目标，输出时把无向对规范化为 (min, max)。
 class GridQuery:
-    """Spatial-hash broadphase + narrowphase contact query for VT and undirected EE pairs."""
+    """Captured or eager broad and narrow phase for VT and undirected EE pairs."""
 
     def __init__(self, detector, positions, radius, epsilon, capacities, *, capture=True):
         model = detector.model
@@ -177,29 +178,51 @@ class GridQuery:
         n_verts = len(positions)
         n_edges = len(edges)
 
+        # counting 后端且未指定缓冲上限时，按顶点/边数的 64 倍扩容并设上下限。
+        use_counting = (
+            config.collision_backend == "counting"
+            and config.vt_buffer_size is None
+            and config.ee_buffer_size is None
+            and device.type == "cuda"
+        )
+        if use_counting:
+            vt_cap = max(vt_cap, min(max(n_verts * 64, 131072), 4_194_304))
+            ee_cap = max(ee_cap, min(max(n_edges * 64, 262144), 8_388_608))
+            self.capacities = (vt_cap, ee_cap)
+
         # VT 槽位：源为 n_verts 个顶点，目标为全部面；过滤器保存需要排除的拓扑近邻键。
         self.vt = _QuerySlot(
             kind="vt",
             primitives=faces,
             filters=model.vertex_triangle_filter,
-            filter_offsets=_filter_offsets("vt", model.vertex_triangle_filter, faces, n_verts),
+            filter_offsets=None if use_counting else _filter_offsets("vt", model.vertex_triangle_filter, faces, n_verts),
             limit=config.vt_buffer_size,
             capacity=vt_cap,
-            targets=torch.empty((n_verts, vt_cap), dtype=torch.int32, device=device),
-            counts=torch.empty(n_verts, dtype=torch.int32, device=device),
+            targets=None if use_counting else torch.empty((n_verts, vt_cap), dtype=torch.int32, device=device),
+            counts=None if use_counting else torch.empty(n_verts, dtype=torch.int32, device=device),
         )
         # EE 槽位：源为 n_edges 条边，目标也是边；无向对在打包时规范化。
         self.ee = _QuerySlot(
             kind="ee",
             primitives=edges,
             filters=model.edge_edge_filter,
-            filter_offsets=_filter_offsets("ee", model.edge_edge_filter, edges, n_edges),
+            filter_offsets=None if use_counting else _filter_offsets("ee", model.edge_edge_filter, edges, n_edges),
             limit=config.ee_buffer_size,
             capacity=ee_cap,
-            targets=torch.empty((n_edges, ee_cap), dtype=torch.int32, device=device),
-            counts=torch.empty(n_edges, dtype=torch.int32, device=device),
+            targets=None if use_counting else torch.empty((n_edges, ee_cap), dtype=torch.int32, device=device),
+            counts=None if use_counting else torch.empty(n_edges, dtype=torch.int32, device=device),
         )
         self.slots = (self.vt, self.ee)
+        self.counting = None
+        if use_counting:
+            cached_filters = getattr(detector, "_counting_filters", None)
+            self.counting = CountingEngine(
+                positions, faces, edges, model.vertex_triangle_filter, model.edge_edge_filter,
+                radius, epsilon, (vt_cap, ee_cap), getattr(model, "cloth_counts", None),
+                cached_filters=cached_filters,
+            )
+            if cached_filters is None:
+                detector._counting_filters = (self.counting.vt_flt, self.counting.ee_flt)
         self.summary = None
         self.graph = None
 
@@ -246,6 +269,9 @@ class GridQuery:
     #   offsets —— kept 的 CSR 前缀和；
     #   summary —— [vt_total, vt_max, ee_total, ee_max]。
     def calculate(self):
+        if self.counting is not None:
+            self.summary = self.counting.run(self.positions)
+            return
         summary = []
         for slot in self.slots:
             self._query_slot(slot)
@@ -286,6 +312,8 @@ class GridQuery:
     # 由 summary 取出 VT/EE 总数，分别打包后组成 ContactPairs。
     def pairs(self, summary) -> ContactPairs:
         vt_total, _, ee_total, _ = summary
+        if self.counting is not None:
+            return self.counting.pairs(vt_total, ee_total)
         vertex_ids, face_ids = self._pack_slot(self.vt, vt_total)
         edge_a, edge_b = self._pack_slot(self.ee, ee_total)
         return ContactPairs(vertex_ids, face_ids, edge_a, edge_b)
@@ -319,8 +347,9 @@ class Detector:
     def get_query(self, positions, radius, epsilon, capture) -> GridQuery:
         config = self.config
         limits = (config.vt_buffer_size, config.ee_buffer_size)
-        key = (radius, epsilon, limits, positions.device, positions.shape, capture)
+        # key 覆盖碰撞后端、半径、epsilon、缓冲上限、设备、形状与 capture 标志；
         # 只有影响查询结构/缓冲区形状的参数变化时才重建。
+        key = (config.collision_backend, radius, epsilon, limits, positions.device, positions.shape, capture)
         if key != self.query_key:
             vt_reserve, ee_reserve = config.grid_row_reserve or (0, 0)
             vt_cap = config.vt_buffer_size or max(_DEFAULT_ROW_CAPACITY["vt"], vt_reserve)
@@ -342,9 +371,10 @@ class Detector:
             )
             self.captured_query = query
             summary = query.run(query.positions).tolist()
-        # 暴露底层缓冲（例如图执行/调试用），不参与返回值构造。
-        self.buffers["vt"] = (query.vt.targets, query.vt.counts)
-        self.buffers["ee"] = (query.ee.targets, query.ee.counts)
+        # 暴露底层缓冲（例如图执行/调试用），不参与返回值构造；counting 后端不维护这些缓冲。
+        if query.counting is None:
+            self.buffers["vt"] = (query.vt.targets, query.vt.counts)
+            self.buffers["ee"] = (query.ee.targets, query.ee.counts)
         return query.pairs(summary)
 
     # 检测入口：epsilon 缺省取 config.edge_eps；positions.float() 仅用于生成/查找查询结构，
@@ -410,4 +440,5 @@ class SurfaceDetector(Detector):
     def detect(self, positions, radius, *, edge_eps=None, capture=True) -> ContactPairs:
         surface = positions[self.surface_ids]
         pairs = super().detect(surface, radius, edge_eps=edge_eps, capture=capture)
-        return ContactPairs(self.surface_ids[pairs.vertex_ids], pairs.face_ids, pairs.edge_a, pairs.edge_b)
+        return ContactPairs(self.surface_ids[pairs.vertex_ids], pairs.face_ids, pairs.edge_a, pairs.edge_b,
+                            bucket_ends=pairs.bucket_ends, bucket_radius=pairs.bucket_radius)

@@ -17,6 +17,7 @@ physics:
   cloth_contact_stiffness: 1000.0
   friction_eps: 0.01
 solver:
+  collision_backend: counting
   iterations: 30
   dat: true
   query_radius: 0.02

@@ -23,6 +23,7 @@ from nedo.nn.network import LearnedOptimizer
 from nedo.scene import Scene
 from nedo.solver.joint_body import JointBody
 from nedo.solver.solver import Solver
+from nedo.solver.deformable_body import DeformableBody, DeformableBodyConfig
 from nedo.state import Control, State
 
 
@@ -152,8 +153,16 @@ def compute_metrics(state, model, solver, joint_body, body, terms, dt, elapsed):
     }
     # 躯体接触查询：gap 为顶点到碰撞平面的有符号距离，负值表示穿透。
     if solver.body_query is not None:
-        contact = solver.body_query.query(state.positions, body)
-        gap = ((state.positions[:, None] - contact.collision_points) * contact.collision_normals).sum(-1)
+        bq = solver.body_query
+        planes = getattr(bq, "_metric_planes", None)
+        if planes is None or len(planes.collision_points) != len(state.positions):
+            planes = bq.allocate_planes(len(state.positions), state.positions.device)
+            bq._metric_planes = planes
+        bq.query_into(
+            state.positions, body, body, planes,
+            max_dist=1.0e8, cull_radius=1.0e-3 if bq.all_closed else 0.0, prev_faces=None, refit=True,
+        )
+        gap = ((state.positions[:, None] - planes.collision_points) * planes.collision_normals).sum(-1)
         row["body_max_depth_mm"] = float((-gap).clamp_min(0).max() * 1000)
     # JointBody 会在 step 中写入与耦合求解相关的指标。
     if joint_body is not None:
@@ -233,16 +242,22 @@ class RolloutRecorder:
 #   1) 解析 plan 与场景，加载 checkpoint 并实例化 LearnedOptimizer（eval 模式）；
 #   2) 可选 Morton 重排，构建布料或四面体模型，并创建 Solver；
 #   3) 用 plan 的 stitch/attachment 字段为求解器能量添加约束；
-#   4) 若 plan 含 body_motion，则创建 JointBody 进行布料-躯体耦合求解；
+#   4) 若启用 deformable_body（命令行参数或 plan 字段），创建 DeformableBody 进行耦合求解；
+#      否则若 plan 含 body_motion，则创建 JointBody 进行布料-躯体耦合求解；
 #   5) 按 save_stride/check_stride 分块推进仿真，记录帧并写入 metrics.jsonl；
 #   6) try 前已复制 plan.yaml；finally 中补齐末帧，写 rollout.npz、result.json。
 # 输出目录必须不存在（exist_ok=False）；try 块内（输出目录已创建后）的失败会写 status=failed，更早的异常不会生成结果文件。
-def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
+def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *,
+                collision_backend=None, deformable_body: DeformableBodyConfig | bool | None = None):
     # 统一解析为绝对路径，保证后续相对路径（base_config、sequence 等）以 plan 所在目录为基准。
     path = config_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
     device = resolve_device()
     plan, config, scene = load_plan_and_scene(path, device)
+
+    # 命令行指定 collision_backend 时覆盖配置中的 solver.collision_backend。
+    if collision_backend is not None:
+        config = replace(config, solver=replace(config.solver, collision_backend=collision_backend))
 
     # checkpoint 在 CPU 上加载；network 权重转为 eval 并搬到当前 CUDA 设备。
     weights = inference_weights(load_checkpoint(checkpoint_path))
@@ -308,8 +323,33 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
     has_attachments = isinstance(solver.energy, StitchEnergy) and solver.energy.attachment_ids.numel() > 0
     previous_body = scene.body_at(0)
     joint_body = None
-    # body_motion 表示碰撞体也在运动，需要 JointBody 做布-体联合投影。
-    if "body_motion" in plan:
+    # 启用 deformable_body（命令行显式指定或 plan 字段开启）时使用 DeformableBody 进行躯体-布料耦合；
+    # 否则 body_motion 表示碰撞体也在运动，需要 JointBody 做布-体联合投影。
+    plan_db = plan.get("deformable_body")
+    use_db = (
+        deformable_body is not False
+        and (deformable_body is not None or (plan_db is not None and plan_db is not False))
+    )
+    if use_db:
+        db_cfg = (
+            deformable_body
+            if isinstance(deformable_body, DeformableBodyConfig)
+            else DeformableBodyConfig(**(plan_db if isinstance(plan_db, dict) else {}))
+        )
+        attachments = (
+            (scene.attachment_body_ids, scene.attachment_barycentric, scene.attachment_offsets)
+            if has_attachments
+            else None
+        )
+        joint_body = DeformableBody(
+            solver,
+            previous_body,
+            collision_faces,
+            db_cfg,
+            scene.targets if has_attachments else None,
+            attachments=attachments,
+        )
+    elif "body_motion" in plan:
         joint_body = JointBody(
             solver,
             previous_body,
@@ -341,9 +381,9 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
 
     # failure 记录异常摘要；无论成功失败，finally 都会写出结果文件。
     failure = None
-    # 无 JointBody 且启用 CUDA graph 时，可以按 save/check 步长的对齐点批量推进多帧。
+    # 无 JointBody（或使用支持批量的 DeformableBody）且启用 CUDA graph 时，可以按 save/check 步长的对齐点批量推进多帧。
     # 否则每次只推进一步（strides=(1,)）。
-    can_batch = joint_body is None and solver.config.cuda_graph
+    can_batch = (joint_body is None or isinstance(joint_body, DeformableBody)) and solver.config.cuda_graph
     strides = (save_stride, check_stride) if can_batch else (1,)
     try:
         # 每次循环推进到 min(下一个 save 对齐点, 下一个 check 对齐点, 总步数)。
@@ -367,6 +407,9 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
                 # JointBody 每次只处理一个控制量；普通求解器可批量处理多帧。
                 if joint_body is None:
                     terms = solver.step_many(state, controls, compute_last_energy=measure_step)
+                elif isinstance(joint_body, DeformableBody):
+                    terms = joint_body.step_many(state, controls, compute_last_energy=measure_step)
+                    body = joint_body.positions
                 else:
                     terms = joint_body.step(state, controls[0], compute_energy=measure_step)
                     body = joint_body.positions
@@ -397,6 +440,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
         result = {
             "case": path.stem,
             "weights": str(checkpoint_path),
+            "collision_backend": config.solver.collision_backend,
             "steps": state.frame,
             "total_steps": steps,
             "status": "failed" if failure else "complete",
@@ -426,9 +470,32 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--weights", type=Path, required=True, help="Model weights checkpoint")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--collision-backend", choices=("grid", "counting"), help="Override solver.collision_backend")
+    parser.add_argument("--deformable-body", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable or disable DeformableBody co-simulation (defaults to scene YAML)")
+    parser.add_argument("--body-target-stiffness", type=float, default=100.0)
+    parser.add_argument("--body-membrane-stiffness", type=float, default=800.0)
+    parser.add_argument("--body-regularization", choices=("membrane", "laplacian", "none"), default="membrane")
+    parser.add_argument("--body-query-radius-scale", type=float, default=1.2)
     args = parser.parse_args()
-    # 解析完成后交给 run_rollout 执行实际流程。
-    run_rollout(args.config, args.weights, args.output)
+    # 解析完成后交给 run_rollout 执行实际流程：
+    # --deformable-body 为 True 时由命令行刚度等参数构造 DeformableBodyConfig，
+    # 为 False 时显式禁用，缺省则交由 plan 中的 deformable_body 字段决定。
+    if args.deformable_body is True:
+        db_cfg = DeformableBodyConfig(
+            target_stiffness=args.body_target_stiffness,
+            membrane_stiffness=args.body_membrane_stiffness,
+            regularization=args.body_regularization,
+            query_radius_scale=args.body_query_radius_scale,
+        )
+    elif args.deformable_body is False:
+        db_cfg = False
+    else:
+        db_cfg = None
+    run_rollout(
+        args.config, args.weights, args.output,
+        collision_backend=args.collision_backend, deformable_body=db_cfg,
+    )
 
 
 if __name__ == "__main__":

@@ -273,15 +273,21 @@ class IterationGraph:
         raw = state.collision_snapshot.contacts
         # graph_pair_reserve 允许用户直接指定最小容量 (vt, ee)（推测：用于减少容量不足导致的重建）。
         vt_reserve, ee_reserve = solver.config.graph_pair_reserve or (0, 0)
-        # 2 倍当前数量并向上取 2 的幂，留出接触数增长的余量；至少为 2。
-        vt_cap = max(2 * triton.next_power_of_2(max(len(raw.vertex_ids), 1)), vt_reserve)
-        ee_cap = max(2 * triton.next_power_of_2(max(len(raw.edge_a), 1)), ee_reserve)
+        # 当前接触数量向上取 2 的幂后乘以余量（带表面检测时 8 倍，否则 4 倍），
+        # 并保留不低于 131072（VT）/ 262144（EE）的下限与用户预留量。
+        headroom = 8 if getattr(solver.detector, "surface_ids", None) is not None else 4
+        vt_cap = max(headroom * triton.next_power_of_2(max(len(raw.vertex_ids), 1)), 131072, vt_reserve)
+        ee_cap = max(headroom * triton.next_power_of_2(max(len(raw.edge_a), 1)), 262144, ee_reserve)
+        self.bucket_ends = torch.zeros(32, dtype=torch.int32, device=device)
+        self.bucket_ends_wp = wp.from_torch(self.bucket_ends)
         # 固定地址的接触对缓冲：图内刷新会原地写入；有效长度由 status 中的计数决定。
         self.pairs = ContactPairs(
             torch.empty(vt_cap, dtype=torch.int32, device=device),
             torch.empty(vt_cap, dtype=torch.int32, device=device),
             torch.empty(ee_cap, dtype=torch.int32, device=device),
             torch.empty(ee_cap, dtype=torch.int32, device=device),
+            bucket_ends=self.bucket_ends,
+            bucket_radius=float(solver.config.query_radius),
         )
         # 图内接触快照：reference 是检测所依据的顶点位置，contacts 指向上述固定缓冲。
         self.snapshot = ContactSnapshot(state.collision_snapshot.reference.clone(), self.pairs)
@@ -477,6 +483,11 @@ class IterationGraph:
             dst[:len(src)].copy_(src)
         self.status[_VT_COUNT].fill_(len(contacts.vertex_ids))
         self.status[_EE_COUNT].fill_(len(contacts.edge_a))
+        if contacts.bucket_ends is not None and contacts.bucket_radius == self.pairs.bucket_radius:
+            self.bucket_ends.copy_(contacts.bucket_ends)
+        else:
+            self.bucket_ends[:16].fill_(len(contacts.vertex_ids))
+            self.bucket_ends[16:].fill_(len(contacts.edge_a))
         self.snapshot_source = snapshot
 
     # 把一帧控制输入复制进图内私有缓冲。
@@ -527,6 +538,10 @@ class IterationGraph:
             contact = state.body_contact
             targets.extend((self.body.collision_points, self.body.collision_displacement, self.body.collision_normals))
             sources.extend((contact.collision_points, contact.collision_displacement, contact.collision_normals))
+            if self.solver.body_query is not None:
+                self.solver.body_query.invalidate_cache(self.body_prev_faces)
+            else:
+                self.body_prev_faces.fill_(-1)
         torch._foreach_copy_(targets, sources)
         self.load_controls(control)
         # 恢复迭代进度并清除控制标志；具体某一步是否 prepare/finish 由重放时的
@@ -639,6 +654,7 @@ class IterationGraph:
             pair_counts=self.pair_counts,
             body_stiffness=self.body_stiffness,
             cloth_stiffness=self.cloth_stiffness,
+            reference=self.snapshot.reference,
         )
         update, history = self.network(
             gradient=gradient[None],
@@ -729,6 +745,11 @@ class IterationGraph:
     # VT 先打包，再用 surface_ids 把局部顶点 id 映射为全局 id；随后打包 EE。
     def pack_snapshot(self):
         self.snapshot.reference.copy_(self.state.candidate)
+        if self.query.counting is not None:
+            self.query.counting.copy_pairs_into(
+                self.pairs, self.status_wp, self.surface_ids_wp, self.bucket_ends_wp,
+            )
+            return
         self._pack_slot(self.query.vt, self.pairs.vertex_ids, self.pairs.face_ids)
         if self.surface_ids_wp is not None:
             wp.launch(
@@ -737,11 +758,13 @@ class IterationGraph:
                 inputs=[from_torch(self.pairs.vertex_ids), self.surface_ids_wp, self.status_wp],
             )
         self._pack_slot(self.query.ee, self.pairs.edge_a, self.pairs.edge_b)
+        self.bucket_ends[:16].copy_(self.status[_VT_COUNT:_VT_COUNT + 1].expand(16))
+        self.bucket_ends[16:].copy_(self.status[_EE_COUNT:_EE_COUNT + 1].expand(16))
 
     # 把图内查询缓冲回填给检测器，供上层诊断读取（例如 infer.py 统计候选数与丢弃数）。
     # 仅在本次图内刷新成功写入（UPDATED=1）时执行。
     def _sync_detector_buffers(self):
-        if self.query is not None and self.last_status[_UPDATED]:
+        if self.query is not None and self.last_status[_UPDATED] and self.query.counting is None:
             self.solver.detector.buffers["vt"] = (self.query.vt.targets, self.query.vt.counts)
             self.solver.detector.buffers["ee"] = (self.query.ee.targets, self.query.ee.counts)
 
@@ -809,6 +832,8 @@ class IterationGraph:
                 self.pairs.face_ids[:vt_count].clone(),
                 self.pairs.edge_a[:ee_count].clone(),
                 self.pairs.edge_b[:ee_count].clone(),
+                bucket_ends=self.bucket_ends.clone(),
+                bucket_radius=self.pairs.bucket_radius,
             )
             state.collision_snapshot = ContactSnapshot(self.snapshot.reference.clone(), pairs)
             self.snapshot_source = state.collision_snapshot

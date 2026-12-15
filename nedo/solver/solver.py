@@ -336,6 +336,7 @@ class Solver:
             cloth_pairs=state.collision_snapshot.contacts,
             cloth_stiffness=cloth_stiffness,
             body_stiffness=body_stiffness,
+            reference=state.collision_snapshot.reference,
         )
         return {
             "gradient": gradient[None],

@@ -7,11 +7,12 @@
 from dataclasses import dataclass, replace
 
 import torch
+import triton
 
 from ..state import ContactPairs, ContactSnapshot
 from ..warp_utils import KernelLauncher, from_torch
 from .dat import DAT
-from .hash import Detector, query_bipartite
+from .hash import Detector, GridQuery, _next_capacity, query_bipartite
 from .topology import contact_filter_keys, mesh_topology
 
 
@@ -29,7 +30,8 @@ class JointBodyConfig:
 
 # 联合网格的轻量描述：rest 为拼接后的静止顶点（布料 + 刚体），
 # faces/edges 为拼接后的面/边（刚体索引统一加 nv），
-# 可选 int32 副本与 VT/EE 过滤键。config 沿用布料的物理配置。
+# 可选 int32 副本与 VT/EE 过滤键，cloth_counts 记录联合网格中布料部分的 (nv, nf, ne)。
+# config 沿用布料的物理配置。
 @dataclass(frozen=True)
 class _JointMesh:
     rest: torch.Tensor
@@ -40,6 +42,7 @@ class _JointMesh:
     edges_i32: torch.Tensor | None = None
     vertex_triangle_filter: torch.Tensor | None = None
     edge_edge_filter: torch.Tensor | None = None
+    cloth_counts: tuple[int, int, int] | None = None
 
 
 # 计算每个原语（面或边）AABB 的最大轴长，返回形状 (n_primitives,)。
@@ -104,6 +107,9 @@ class BodyDAT:
 
         # 检测模型可能排除超大刚体原语；DAT 始终使用完整联合网格。
         det_model = self._build_detector_mesh(cloth, body, body_faces, body_edges, solver_config.filter_rings)
+        # 非 self_contact 时记录布料部分的计数，供 counting 后端在 GPU 上直接划分接触对。
+        if not config.self_contact:
+            det_model = replace(det_model, cloth_counts=(self.nv, self.nf, self.ne))
         self.detector = Detector(det_model, self.solver_config)
         self.dat = DAT(self.model, query_radius=solver_config.query_radius, gamma=solver_config.dat_gamma)
         self.faces_wp = from_torch(self.model.faces_i32)
@@ -112,6 +118,10 @@ class BodyDAT:
         # 复用缓冲：pack()/project() 每步都向其中拼接，避免反复分配。
         self._current_buf = torch.empty_like(rest)
         self._proposal_buf = torch.empty_like(rest)
+        # 存在未使用顶点时提供 surface 掩码的 int32 副本，以及 GPU 划分用的计数/安全缓冲。
+        self.surface_mask_i32 = self.surface_vertices.to(torch.int32).contiguous() if self.has_unused_vertices else None
+        self._jcounts = torch.zeros(6, dtype=torch.int32, device=body.device)
+        self._jsafe = torch.zeros(1, dtype=torch.int32, device=body.device)
         # snapshot 为最近一次检测结果；updates 用于 refresh_interval 门控，detections 仅统计累计检测次数。
         self.snapshot = None
         self.cloth_snapshot = None
@@ -137,6 +147,14 @@ class BodyDAT:
                 be_large = _primitive_extents(body, body_edges) > large_thresh
         # 任一类原语存在超大项即走拆分路径。
         self.has_large = bf_large is not None and bool(bf_large.any() or be_large.any())
+        # counting 后端下，若超大原语占比很小（<=8%），留在细网格中更划算，取消拆分。
+        if (self.has_large and self.solver_config.collision_backend == "counting"
+                and not self.config.self_contact):
+            large_f = int(bf_large.sum()) if bf_large is not None else 0
+            large_e = int(be_large.sum()) if be_large is not None else 0
+            if (large_f <= 0.08 * max(len(self.model.faces), 1)
+                    and large_e <= 0.08 * max(len(self.model.edges), 1)):
+                self.has_large = False
 
         if self.has_large:
         # 拆分后：原语 id 分为 small/large 两组，分别建立映射。
@@ -175,43 +193,110 @@ class BodyDAT:
             )
 
         # 无大原语：把布料与刚体的接触过滤键合并。
-        body_vt, body_ee = contact_filter_keys(body_faces, body_edges, len(body), filter_rings)
-        # body_vt/body_ee 使用刚体局部编号；重映射时加上布料的行列偏移。
-        vt = torch.cat((
-            _remap_keys(cloth.vertex_triangle_filter, self.nf, len(self.model.faces)),
-            _remap_keys(body_vt, len(body_faces), len(self.model.faces), row_offset=self.nv, col_offset=self.nf),
-        )).sort().values
-        ee = torch.cat((
-            _remap_keys(cloth.edge_edge_filter, self.ne, len(self.model.edges)),
-            _remap_keys(body_ee, len(body_edges), len(self.model.edges), row_offset=self.ne, col_offset=self.ne),
-        )).sort().values
+        vt = _remap_keys(cloth.vertex_triangle_filter, self.nf, len(self.model.faces))
+        ee = _remap_keys(cloth.edge_edge_filter, self.ne, len(self.model.edges))
+        # counting 后端在非 self_contact 模式下会在窄相前裁剪刚体-刚体对，无需合并刚体过滤键；
+        # 其余情况仍需合并，且两类键序列均已排序、刚体行接在布料行之后。
+        if self.config.self_contact or self.solver_config.collision_backend != "counting":
+            body_vt, body_ee = contact_filter_keys(body_faces, body_edges, len(body), filter_rings)
+            # Both CSR key sequences are sorted, and body rows follow cloth rows.
+            # body_vt/body_ee 使用刚体局部编号；重映射时加上布料的行列偏移。
+            vt = torch.cat((vt, _remap_keys(body_vt, len(body_faces), len(self.model.faces),
+                                            row_offset=self.nv, col_offset=self.nf)))
+            ee = torch.cat((ee, _remap_keys(body_ee, len(body_edges), len(self.model.edges),
+                                            row_offset=self.ne, col_offset=self.ne)))
         return replace(self.model, vertex_triangle_filter=vt, edge_edge_filter=ee)
 
     # 把布料与刚体位置拼接到复用缓冲，返回联合位置 (nv+n_body, 3)。
     def pack(self, cloth: torch.Tensor, body: torch.Tensor) -> torch.Tensor:
         return torch.cat((cloth, body), out=self._current_buf)
 
+    # 是否可在 GPU 上直接做接触对划分：无大原语、非 self_contact、counting 后端且数据在 CUDA 上。
+    @property
+    def can_gpu_partition(self) -> bool:
+        return (not self.has_large and not self.config.self_contact
+                and self.solver_config.collision_backend == "counting"
+                and self.model.rest.is_cuda)
+
     # 在联合位置集上执行一次检测，并生成三类快照/接触对：
     #   - snapshot：完整快照（供 DAT）；
     #   - cloth_snapshot：仅布料自碰撞子集；
     #   - cross_pairs：刚体顶点-布料面、跨布料/刚体的 EE（供 pair 接触力）。
-    @torch.no_grad()
     # 参数 positions 为联合位置 (nv+n_body, 3)。
+    @torch.no_grad()
     def detect(self, positions):
         # 检测使用位置副本作为参考；DAT 的球面预算以该参考为中心，AABB 则由 project 的 current/origin 与位移扩张。
         reference = positions.clone()
+        # GPU 划分快路径：直接运行 counting 查询，并在 GPU 上把接触对分成 all/cloth/cross 三组。
+        if self.can_gpu_partition:
+            query = self.detector.get_query(reference, self.dat.query_radius, self.solver_config.edge_eps, True)
+            summary = query.run(reference).tolist()
+            _, vt_max, _, ee_max = summary
+            # 按实际需求重新分配缓冲区容量；容量不足时重建查询。
+            capacities = (_next_capacity(query.vt, vt_max), _next_capacity(query.ee, ee_max))
+            if capacities != query.capacities:
+                query = GridQuery(
+                    self.detector, query.positions, query.radius, query.epsilon, capacities,
+                    capture=query.graph is not None,
+                )
+                self.detector.captured_query = query
+                summary = query.run(query.positions).tolist()
+            vt_tot, _, ee_tot, _ = summary
+            dev = reference.device
+            vt_cap = triton.next_power_of_2(max(vt_tot, 1))
+            ee_cap = triton.next_power_of_2(max(ee_tot, 1))
+            # 为 all/cloth/cross 三组输出各分配一对 VT/EE 缓冲区。
+            def _alloc_pairs(vc, ec):
+                v_buf = torch.empty((2, vc), dtype=torch.int32, device=dev)
+                e_buf = torch.empty((2, ec), dtype=torch.int32, device=dev)
+                return ContactPairs(v_buf[0], v_buf[1], e_buf[0], e_buf[1])
+            all_buf = _alloc_pairs(vt_cap, ee_cap)
+            cloth_buf = _alloc_pairs(vt_cap, ee_cap)
+            cross_buf = _alloc_pairs(vt_cap, ee_cap)
+            all_bends = torch.zeros(32, dtype=torch.int32, device=dev)
+            cloth_bends = torch.zeros(32, dtype=torch.int32, device=dev)
+            cross_bends = torch.zeros(32, dtype=torch.int32, device=dev)
+            # 调用 counting 内核在 GPU 上完成三组接触对的划分与计数。
+            query.counting.partition_joint_into(
+                all_buf, cloth_buf, cross_buf,
+                all_bends, cloth_bends, cross_bends,
+                self._jcounts, self._jsafe,
+                self.nv, self.nf, self.ne, self.surface_mask_i32,
+            )
+            av, ae, cv, ce, xv, xe = self._jcounts.tolist()
+            rad = self.dat.query_radius
+            all_pairs = ContactPairs(all_buf.vertex_ids[:av], all_buf.face_ids[:av],
+                                     all_buf.edge_a[:ae], all_buf.edge_b[:ae],
+                                     bucket_ends=all_bends, bucket_radius=rad)
+            cloth_pairs = ContactPairs(cloth_buf.vertex_ids[:cv], cloth_buf.face_ids[:cv],
+                                       cloth_buf.edge_a[:ce], cloth_buf.edge_b[:ce],
+                                       bucket_ends=cloth_bends, bucket_radius=rad)
+            cross_pairs = ContactPairs(cross_buf.vertex_ids[:xv], cross_buf.face_ids[:xv],
+                                       cross_buf.edge_a[:xe], cross_buf.edge_b[:xe],
+                                       bucket_ends=cross_bends, bucket_radius=rad)
+            # 保存完整快照、布料自碰撞快照与跨集合接触对。
+            self.snapshot = ContactSnapshot(reference, all_pairs)
+            self.cloth_snapshot = ContactSnapshot(reference[:self.nv], cloth_pairs)
+            self.cross_pairs = cross_pairs
+            self.updates = 0
+            self.detections += 1
+            return
+
         # 在联合顶点集上执行检测，得到候选接触对。
         pairs = self.detector.detect(reference, self.dat.query_radius, capture=positions.is_cuda)
+        # The counting search prunes body-only pairs before its narrow phase.
+        # Only pay for a second compaction when this mesh needs further filtering.
         # self_contact 时保留所有 EE 对及源顶点为表面顶点的 VT 对；
         # 否则 VT 还必须涉及布料，EE 至少有一条边属于布料。
-        keep_vt = self.surface_vertices[pairs.vertex_ids]
-        if self.config.self_contact:
-            keep_ee = torch.ones_like(pairs.edge_a, dtype=torch.bool)
-        else:
-            keep_vt &= (pairs.vertex_ids < self.nv) | (pairs.face_ids < self.nf)
+        # counting 后端已经在窄相前裁剪刚体-刚体对，仅当非 counting 后端时才需要额外过滤。
+        if not self.config.self_contact and self.solver_config.collision_backend != "counting":
+            keep_vt = self.surface_vertices[pairs.vertex_ids] & ((pairs.vertex_ids < self.nv) | (pairs.face_ids < self.nf))
             keep_ee = (pairs.edge_a < self.ne) | (pairs.edge_b < self.ne)
-        # 统一过滤 VT 与 EE。
-        pairs = pairs.select(keep_vt, keep_ee)
+            pairs = pairs.select(keep_vt, keep_ee)
+        elif self.has_unused_vertices:
+            # 否则仅剔除源顶点不是表面顶点的 VT 对。
+            vt_idx = self.surface_vertices[pairs.vertex_ids].nonzero().flatten()
+            pairs = ContactPairs(pairs.vertex_ids[vt_idx], pairs.face_ids[vt_idx], pairs.edge_a, pairs.edge_b)
 
         vt_v = pairs.vertex_ids
         vt_f = pairs.face_ids
@@ -234,7 +319,15 @@ class BodyDAT:
                 ee_a = torch.cat((ee_a, lea))
                 ee_b = torch.cat((ee_b, self.large_edge_map[leb]))
 
-        pairs = ContactPairs(vt_v, vt_f, ee_a, ee_b)
+        # 拆分大原语后需要重建接触对（无 bucket 元数据）；否则保留原 bucket 信息。
+        if self.has_large:
+            pairs = ContactPairs(vt_v, vt_f, ee_a, ee_b)
+        else:
+            pairs = ContactPairs(
+                vt_v, vt_f, ee_a, ee_b,
+                bucket_ends=pairs.bucket_ends,
+                bucket_radius=pairs.bucket_radius,
+            )
         # 保存完整快照与布料自碰撞快照，供投影与能量计算使用。
         self.snapshot = ContactSnapshot(reference, pairs)
 
