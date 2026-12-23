@@ -298,6 +298,8 @@ def friction_work(relative: wp.vec3, normal: wp.vec3, load: float, epsilon: floa
     gradient = wp.vec3(0.0)
     if distance > 0.0:
         gradient = derivative * (tangent / distance)
+        #前面 gradient = derivative * (tangent / distance) 里的 tangent 已经垂直于 normal（前面构造时减过法向分量），
+        # 所以这行结果基本不变；它主要防止浮点误差在法向留下极小的分量，保证摩擦只作用在切平面内。
         gradient -= wp.dot(gradient, normal) * normal
     return value, gradient
 

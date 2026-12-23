@@ -82,6 +82,7 @@ def bending(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3, weight: float,
             compute_values: bool, compute_gradients: bool):
     a, b, c, d = x2 - x0, x3 - x0, x3 - x1, x2 - x1
     first, second, edge = wp.cross(a, b), wp.cross(c, d), x3 - x2
+    # al, bl命名不好，易和a，b 含义混淆
     al, bl, el = wp.length(first), wp.length(second), wp.length(edge)
     value = 0.0
     zero = wp.vec3(0.0)

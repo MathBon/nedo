@@ -61,16 +61,27 @@ def node_features(
 # lengths [K] 为每个节点的条目数；node_ids [M] 为每个条目所属的节点编号。
 # 通过 segment_reduce 按节点求峰值/自由数/平方和，再广播回 M 个条目；返回 ([M,9], [M,3])。
 def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
+    # 固定点掩码扩一维为 [M,1]，便于广播清零/屏蔽 xyz 三个分量。
     mask = pinned[:, None]
+    # 当前物理梯度脱离计算图（特征输入不需要反传），并把固定点处的梯度置 0。
     raw_gradient = gradient.detach().masked_fill(mask, 0)
+    # 当前 dtype 的最小正正规数，用于后续除零/开方保护。
     tiny = torch.finfo(raw_gradient.dtype).tiny
+    # 每个顶点三个分量取绝对值最大值 [M]，再按 episode 分段取最大，得到每段梯度峰值 [K]。
     peak = torch.segment_reduce(raw_gradient.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+    # 用每段峰值把梯度缩放到大致 [-1,1]（峰值为 0 时用 1 避免除零），并广播回各顶点 [M,3]。
     scaled = raw_gradient / torch.where(peak > 0, peak, 1.0)[node_ids, None]
+    # 统计每段未被固定（自由）的顶点数 [K]。
     free_count = torch.segment_reduce((~pinned).to(raw_gradient.dtype), "sum", lengths=lengths, unsafe=True)
+    # 每段自由顶点对应的总坐标分量数（×3），下限 1 防止全固定时除以 0。
     count = (free_count * 3).clamp_min(1)
+    # 归一化梯度的平方和为每段均方值：固定点 raw_gradient=0 不贡献分子，分母只用自由分量数。
     mean_square = torch.segment_reduce(scaled.square().sum(-1), "sum", lengths=lengths, unsafe=True) / count
+    # 乘回峰值还原为原始梯度在自由分量上的 RMS，再广播到每个顶点 [M,1]，供特征归一化使用。
     gradient_rms = (peak * mean_square.clamp_min(tiny).sqrt()).clamp_min(tiny)[node_ids, None]
+    # 将每段对数步长取指数并限制下限，按 vertex/episode 归属广播为每顶点三个轴的步长 [M,3]。
     update_scale = history.log_scale.exp().clamp_min(tiny).squeeze(1)[node_ids]
+    # 拼接 9 通道特征：[当前梯度/RMS, 上一步梯度/RMS, 上一步更新/步长]，并返回置零固定点后的原始梯度。
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
 
 
